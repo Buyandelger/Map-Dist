@@ -7,9 +7,61 @@ from tkinter import filedialog, messagebox, ttk
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from distribution import numeric_value
 from import_dialog import ImportDialog
 from records import Element, Point, Reading
 from spreadsheet_import import read_samples
+
+
+def coordinate_sort_key(text):
+    if text == "Not set":
+        return None
+    return tuple(float(part) for part in text.split(","))
+
+
+def value_sort_key(text):
+    number = numeric_value(text)
+    return (1, text.casefold()) if number is None else (0, number)
+
+
+class SortableTree(ttk.Treeview):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sort_column = None
+        self.sort_descending = False
+        self.sort_columns = {}
+
+    def set_sort_columns(self, columns):
+        self.sort_columns = columns
+        if self.sort_column not in columns:
+            self.sort_column = None
+            self.sort_descending = False
+        for column, (title, _) in columns.items():
+            self.heading(column, text=title, command=lambda column=column: self.sort_by(column))
+        self.apply_sort()
+
+    def sort_by(self, column):
+        self.sort_descending = self.sort_column == column and not self.sort_descending
+        self.sort_column = column
+        self.apply_sort()
+
+    def apply_sort(self):
+        for column, (title, _) in self.sort_columns.items():
+            marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
+            self.heading(column, text=title + marker)
+        if self.sort_column is None:
+            return
+        _, sort_key = self.sort_columns[self.sort_column]
+        sortable, missing = [], []
+        for row in self.get_children():
+            value = sort_key(str(self.set(row, self.sort_column)))
+            if value is None:
+                missing.append(row)
+            else:
+                sortable.append((value, row))
+        sortable.sort(key=lambda item: item[0], reverse=self.sort_descending)
+        for index, row in enumerate([row for _, row in sortable] + missing):
+            self.move(row, "", index)
 
 
 class RecordList:
@@ -19,17 +71,20 @@ class RecordList:
         header = ttk.Frame(frame)
         header.pack(fill="x", pady=(0, 4))
         ttk.Label(header, text=title, font=("TkDefaultFont", 12, "bold")).pack(side="left")
-        self.buttons = []
+        self.buttons = {}
         for label, command in zip(("Add", "Edit", "Delete"), actions):
+            if command is None:
+                continue
             button = ttk.Button(header, text=label, width=6, command=command)
             button.pack(side="left", padx=(5, 0))
-            self.buttons.append(button)
+            self.buttons[label] = button
         listing = ttk.Frame(frame)
         listing.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(listing, columns=[key for key, _, _ in columns],
+        self.tree = SortableTree(listing, columns=[key for key, _, _ in columns],
                                  show="headings", selectmode="browse", height=4)
+        sort_keys = {"coordinates": coordinate_sort_key, "value": value_sort_key}
+        self.tree.set_sort_columns({key: (label, sort_keys.get(key, str.casefold)) for key, label, _ in columns})
         for key, label, width in columns:
-            self.tree.heading(key, text=label)
             self.tree.column(key, width=width, minwidth=45)
         scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -64,13 +119,16 @@ class RecordList:
             self.tree.delete(*children)
         for identifier, values in rows.items():
             self.tree.insert("", "end", iid=str(identifier), values=values)
+        self.tree.apply_sort()
         if rows:
             self.select(selected if selected in rows else next(iter(rows)))
 
-    def update_actions(self, can_add):
-        can_edit = self.selected_id() is not None
-        for button, enabled in zip(self.buttons, (can_add, can_edit, can_edit)):
-            button.state(["!disabled"] if enabled else ["disabled"])
+    def update_actions(self, can_add, *, can_edit=None):
+        has_selection = self.selected_id() is not None
+        enabled = {"Add": can_add, "Edit": has_selection if can_edit is None else can_edit,
+                   "Delete": has_selection}
+        for label, button in self.buttons.items():
+            button.state(["!disabled"] if enabled[label] else ["disabled"])
 
 
 class RecordPanel:
@@ -104,7 +162,7 @@ class RecordPanel:
         )
         self.value_list = RecordList(
             parent, "Values", (("date", "Date and time", 145), ("value", "Value", 110)),
-            (lambda: self.edit_value(False), self.edit_value, self.delete_value), self.value_selected,
+            (None, self.edit_value, None), self.value_selected,
         )
         self.show_all_elements = tk.BooleanVar(master=root)
         ttk.Checkbutton(self.element_list.frame, text="Show all elements", variable=self.show_all_elements,
@@ -136,9 +194,9 @@ class RecordPanel:
         self.point_list.replace(rows, point_id)
         self.point_id = self.point_list.selected_id()
         self.point_list.update_actions(True)
-        self.show_elements(element_id, reading_id, include_selected=True)
+        self.show_elements(element_id, include_selected=True)
 
-    def show_elements(self, element_id=None, reading_id=None, *, include_selected=False):
+    def show_elements(self, element_id=None, *, include_selected=False):
         day = self.active_date.isoformat() if self.active_date is not None else None
         visible = {reading.element_id for reading in self.readings.values() if reading.recorded_at[:10] == day}
         if include_selected:
@@ -148,16 +206,23 @@ class RecordPanel:
                                    if element.point_id == self.point_id and (show_all or key in visible)}, element_id)
         self.element_id = self.element_list.selected_id()
         self.element_list.update_actions(self.point_id is not None and self.active_date is not None)
-        self.show_values(reading_id)
+        self.show_values()
 
-    def show_values(self, reading_id=None):
+    def show_values(self):
         day = self.active_date.isoformat() if self.active_date is not None else None
-        self.value_list.replace({key: (reading.recorded_at, reading.value)
-                                 for key, reading in reversed(self.readings.items())
-                                 if reading.element_id == self.element_id
-                                 and reading.recorded_at[:10] == day}, reading_id)
-        self.value_list.update_actions(self.element_id is not None and self.active_date is not None)
+        current = next(((key, reading) for key, reading in reversed(self.readings.items())
+                        if reading.element_id == self.element_id and reading.recorded_at[:10] == day), None)
+        rows = {}
+        if current is not None:
+            key, reading = current
+            rows[key] = (reading.recorded_at, reading.value)
+        self.value_list.replace(rows)
+        self.value_selected()
         self.on_selection()
+
+    def visible_elements(self):
+        return {self.elements[int(row)].name.casefold(): self.elements[int(row)].name
+                for row in self.element_list.tree.get_children()}
 
     def set_date(self, day):
         self.date_id = next(key for key, value in self.dates.items() if value == day)
@@ -194,7 +259,7 @@ class RecordPanel:
             self.show_values()
 
     def value_selected(self, event=None):
-        self.value_list.update_actions(self.element_id is not None and self.active_date is not None)
+        self.value_list.update_actions(False, can_edit=self.element_id is not None and self.active_date is not None)
 
     def select_point(self, identifier):
         self.point_list.select(identifier)
@@ -335,11 +400,12 @@ class RecordPanel:
         self.open_editor("Edit Element" if edit else "Add Element",
                          (("Element name", element.name if element else ""),), save)
 
-    def edit_value(self, edit=True):
+    def edit_value(self):
         point_id, element_id = self.point_id, self.element_id
-        identifier = self.value_list.selected_id() if edit else None
-        if self.active_date is None or element_id is None or (edit and identifier is None):
+        if self.active_date is None or element_id is None:
             return
+        rows = self.value_list.tree.get_children()
+        identifier = int(rows[0]) if rows else None
         reading = self.readings.get(identifier)
         day = self.active_date.isoformat()
         time = reading.recorded_at[11:] if reading else ""
@@ -350,8 +416,7 @@ class RecordPanel:
             record = Reading.from_form(element_id, timestamp, value)
             return point_id, element_id, self.store.save_value(record, identifier)
 
-        title = "Edit Value" if edit else "Add Value"
-        self.open_editor(f"{title} · {day}",
+        self.open_editor(f"Edit Value · {day}",
                          (("Value", reading.value if reading else ""), ("Time (optional, HH:MM)", time)), save)
 
     def delete_point(self):
@@ -365,13 +430,6 @@ class RecordPanel:
             name = self.elements[self.element_id].name
             self.confirm_delete("Delete Element", f'Delete "{name}" and all of its values?',
                                 self.store.delete_element, self.element_id, self.point_id)
-
-    def delete_value(self):
-        identifier = self.value_list.selected_id()
-        if identifier is not None:
-            reading = self.readings[identifier]
-            self.confirm_delete("Delete Value", f'Delete the value recorded at {reading.recorded_at}?',
-                                self.store.delete_value, identifier, self.point_id, self.element_id)
 
     def confirm_delete(self, title, question, remove, identifier, point_id=None, element_id=None):
         if self.editor is not None:

@@ -10,9 +10,9 @@ py app.py
 
 1. Under **Points**, click **Add** and enter a name and coordinates as `latitude, longitude`. You can click the map to fill in the coordinates. Select a Point from the list or click its map marker.
 2. Under **Elements**, click **Add** to name an Element at the selected Point. Select an Element to see its recorded values.
-3. Under **Values**, click **Add** and enter a date and time in `YYYY-MM-DD HH:MM` format and a text or numeric value. Repeat for each reading.
+3. Select a date and an Element, then click **Edit** under **Values** to set or update its text or numeric value. You can include a time in `HH:MM` format. If multiple readings exist for that date, the panel shows the most recently added one.
 
-Each list has **Edit** and **Delete** actions. You can also double-click a row to edit it. Editing a Point lets you change its name and coordinates. Editing an Element lets you change its name, and editing a value lets you change the reading and its date and time. Deleting a Point also deletes its Elements and values. Deleting an Element also deletes its values. Deletions require confirmation.
+You can also double-click a row to edit it. Editing a Point lets you change its name and coordinates. Editing an Element lets you change its name. Deleting a Point also deletes its Elements and values. Deleting an Element also deletes its values. Deletions require confirmation.
 
 ## Import a spreadsheet
 
@@ -31,6 +31,26 @@ Scroll up over the map to zoom in toward the cursor, and scroll down to zoom out
 **Detailed online contours** adds 100 m, 50 m, 25 m, and 10 m contour intervals as the visible area becomes smaller. It is enabled by default and downloads public elevation tiles for the visible map area in the background. The elevation service receives tile coordinates. The offline contours remain available if the connection fails or you turn off detailed contours. Contour interval is the vertical spacing between lines, and the displayed grid spacing describes the horizontal spacing used to generate them.
 
 **Detailed online waterways** is enabled by default. Zoom in to see lakes, reservoirs, rivers, and streams mapped in OpenStreetMap. The app downloads vector tiles for the visible area in the background. The offline water layer covers broader views and serves as a fallback if the connection fails or you turn off the online layer. Coverage depends on what has been mapped. [OpenFreeMap](https://openfreemap.org/) · [OpenMapTiles](https://openmaptiles.org/docs/schema/) · [OpenStreetMap copyright](https://www.openstreetmap.org/copyright)
+
+## Calculate averages across all dates
+
+Open **Averages** below the map and click **Calculate average**. The table shows Points as rows and uses the visible **Elements** list for its columns. Each numeric reading for those Elements counts once across all dates, including multiple readings on the same date.
+
+Choose an Element from the **Averages** dropdown and click **Draw IDW** to map its averages across all Points with coordinates. The dropdown can also redisplay overlays already drawn in the current session. Hover over a map marker to see its average for the mapped Element. IDW requires at least two distinct locations.
+
+## Calculate soil indices
+
+Select a date, open one of the four soil-index tabs, and click **Calculate** to fill the table. Each tab uses the latest numeric reading for each Element at each Point on the selected date. Choose an Element and click **Draw IDW** to generate its overlay. Dropdown changes only display an overlay already drawn for that Element. **Clear** removes that tab's results and overlays.
+
+The columns come from the visible **Elements** list for the selected Point and date. **Reference values…** shows those Elements and fills in workbook defaults where available. Enter references for additional Elements to calculate their results. Edits apply for the current session.
+
+- **Бохирдлын зэрэг** uses `1 + concentration / MNS limit` for each Element.
+- **Гео-хуримтлалын индекс** uses the workbook's `log₂(concentration / 1.5 × background)` formula.
+- **Баяжилт/хуримтлалын индекс** divides the sample Element-to-Fe ratio by the background Element-to-Fe ratio. Enter **Sample Fe (%)** for each Element in **Reference values…**. Each Element uses its own Fe input across Points. The background Fe value remains a separate input.
+- **Экологийн эрсдэл** multiplies each Element's concentration by its toxic factor.
+
+Blank cells indicate missing reference values or insufficient readings.
+The workbook has no CF-specific MNS limit or geo-accumulation background. To map the saved CF readings directly, choose **CF** in **Map controls** or **Averages**, then click **Draw IDW**.
 
 ## Calculate a distribution
 

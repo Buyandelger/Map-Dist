@@ -19,11 +19,14 @@ class SelectionTests(unittest.TestCase):
         app.clear_button = Mock()
         app.refresh_calculate = Mock()
         app.draw_points = Mock()
+        app.sync_calculation_elements = Mock()
         app.records = SimpleNamespace(point_id=1, element_id=10, active_date=date(2026, 1, 1))
         app.playback_selecting = False
         app.stop_playback = Mock()
         app.map_selection = 1
         app.distribution_selection = (1, 9, 0)
+        app.average_selection = None
+        app.index_overlay = None
         app.distribution_request = 1
         app.distribution_job = None
         app.measurement_revision = 0
@@ -51,6 +54,54 @@ class SelectionTests(unittest.TestCase):
         app.root.after_cancel.assert_called_once_with('scheduled')
         app.show_distribution(Future(), 'Point', 'As', 0, 1)
         app.root.after.assert_not_called()
+
+    def test_average_tooltip_uses_mapped_element_for_hovered_point(self):
+        app = self.make_app()
+        app.records.points = {1: Point("soil-1", 45, 99), 2: Point("soil-2", 46, 100)}
+        app.records.elements = {10: Element(1, "Cr")}
+        app.average_selection = (1, "as")
+        app.average_metrics = {"as": "As"}
+        app.averages = {(1, "as"): 14.8, (2, "as"): 11.5}
+        app.selection_changed()
+        self.assertEqual(app.point_tooltip_text(2), "Period: All dates\nPoint: soil-2\nElement: As\nAverage: 11.5")
+        app.root.after.assert_not_called()
+
+    @patch("app.calculate_value_surface")
+    def test_average_draw_maps_that_element_across_points(self, calculate_surface):
+        app = self.make_app()
+        app.records.points = {1: Point("soil-1", 45, 99), 2: Point("soil-2", 46, 100)}
+        app.average_metrics = {"as": "As", "cr": "Cr"}
+        app.calculation_elements = app.average_metrics
+        app.averages = {(1, "as"): 14.8, (2, "as"): 11.5, (1, "cr"): 50.75}
+        app.averages_loaded = True
+        app.average_picker = Mock()
+        app.average_picker.get.return_value = "As"
+        app.average_status = Mock()
+        app.clear_distribution = Mock()
+        app.start_distribution = Mock()
+        app.calculate_average_distribution()
+        build_surface, point, metric, period, cache_key = app.start_distribution.call_args.args
+        self.assertEqual((point, metric, period), ("soil-1", "As", "All dates average"))
+        self.assertEqual(cache_key, ("average", "as"))
+        build_surface()
+        calculate_surface.assert_called_once_with(app.records.points, {1: 14.8, 2: 11.5}, 1)
+
+    def test_dropdown_restores_cached_overlay_without_drawing_new_idw(self):
+        app = self.make_app()
+        app.average_picker = Mock()
+        app.average_picker.get.return_value = "As"
+        app.average_status = Mock()
+        app.clear_distribution = Mock()
+        app.show_distribution = Mock()
+        app.calculate_average_distribution = Mock()
+        future = Future()
+        future.set_result(object())
+        app.distribution_cache = {("average", "as"): (future, "soil-1", "As", "All dates average",
+                                                       (1, "as"), None, None)}
+        app.show_average_distribution()
+        app.show_distribution.assert_called_once()
+        app.calculate_average_distribution.assert_not_called()
+        self.assertEqual(app.average_selection, (1, "as"))
 
     def test_point_change_preserves_element_name(self):
         panel = RecordPanel.__new__(RecordPanel)

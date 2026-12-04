@@ -44,6 +44,15 @@ def numeric_measurements(elements, name):
     return {identifier: value for identifier, (_, value) in latest.items()}
 
 
+def average_measurements(measurements):
+    groups = defaultdict(list)
+    for reading in measurements:
+        value = numeric_value(reading.value)
+        if value is not None:
+            groups[reading.point_id, reading.name.casefold()].append(value)
+    return {key: mean(values) for key, values in groups.items()}
+
+
 def arcgis_idw(samples, xmin, ymin, xmax, ymax, cell):
     try:
         import arcpy
@@ -95,12 +104,16 @@ def interpolate(x, y, samples):
 
 
 def calculate_surface(points, elements, selected_id, name, *, require_selected=True):
-    center = points[selected_id]
-    if not center.located:
-        raise ValueError("Set coordinates on the selected Point before calculating IDW.")
     measurements = numeric_measurements(elements, name)
     if require_selected and selected_id not in measurements:
         raise ValueError("The selected Point needs a numeric value for this Element.")
+    return calculate_value_surface(points, measurements, selected_id, location_limit=12)
+
+
+def calculate_value_surface(points, measurements, selected_id, *, location_limit=None):
+    center = points[selected_id]
+    if not center.located:
+        raise ValueError("Set coordinates on the selected Point before calculating IDW.")
     longitude_scale = max(0.001, math.cos(math.radians(center.latitude)))
     locations = defaultdict(list)
     for identifier, value in measurements.items():
@@ -110,7 +123,7 @@ def calculate_surface(points, elements, selected_id, name, *, require_selected=T
         x = ((point.longitude - center.longitude + 180) % 360 - 180) * longitude_scale
         y = point.latitude - center.latitude
         locations[x, y].append(value)
-    nearest = sorted(locations, key=lambda location: math.hypot(*location))[:12]
+    nearest = sorted(locations, key=lambda location: math.hypot(*location))[:location_limit]
     if len(nearest) < 2:
         raise ValueError("IDW needs numeric measurements for this Element at two or more distinct locations.")
     samples = [(x, y, mean(locations[x, y])) for x, y in nearest]
