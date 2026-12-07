@@ -4,16 +4,19 @@ import os
 import sys
 import tkinter as tk
 from concurrent.futures import Future
+from collections import defaultdict
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from tkinter import messagebox, ttk
 
 from detailed_contours import contour_interval as online_contour_interval, load_contours
-from distribution import (average_measurements, calculate_surface, calculate_value_surface,
+from distribution import (average_measurements, calculate_value_surface,
                           numeric_measurements, numeric_value, png_image, raster_color)
+from duplication_tab import DuplicationTab
 from index_tab import IndexTab
-from online_water import load_water, tile_request
+from online_water import load_map_tiles, tile_request
 from record_panel import RecordPanel, SortableTree
 from records import ElementStore
 from soil_indices import INDEX_SETTINGS
@@ -77,10 +80,10 @@ class ElementMap:
         self.contour_result = None
         self.contour_job = None
         self.contour_future = None
-        self.water_request = None
-        self.water_result = None
-        self.water_job = None
-        self.water_future = None
+        self.map_tile_request = None
+        self.map_tile_result = None
+        self.map_tile_job = None
+        self.map_tile_future = None
         self.bounds = (0, 0, 1)
         self.zoom = 1
         self.offset = (0, 0)
@@ -91,25 +94,20 @@ class ElementMap:
         self.painted_bounds = None
         self.surface = None
         self.surface_images = []
-        self.surface_colors = []
-        self.pending = False
-        self.distribution_request = 0
-        self.distribution_job = None
-        self.distribution_selection = None
-        self.average_selection = None
-        self.index_overlay = None
-        self.daily_overlay_metric = None
+        self.surface_colors = ()
+        self.distribution_batches = {}
         self.distribution_cache = {}
+        self.distribution_summary = {}
         self.calculation_elements = {}
         self.averages = {}
         self.average_metrics = {}
-        self.averages_loaded = False
-        self.measurement_revision = 0
-        self.map_selection = None
+        self.average_selection = None
+        self.index_overlay = None
+        self.daily_overlay_metric = None
+        self.record_selection = None
+        self.project_id = store.project_id
         self.playback_days = None
         self.playback_job = None
-        self.playback_limits = None
-        self.playback_selecting = False
 
         root.title("Element Map")
         root.geometry("1180x790")
@@ -149,7 +147,6 @@ class ElementMap:
         self.vertical_scroll = tk.Scrollbar(map_view, orient="vertical",
                                             command=lambda *args: self.scroll_map(1, *args), **scrollbar_colors)
         self.vertical_scroll.grid(row=0, column=1, sticky="ns")
-        self.canvas.bind("<Configure>", self.draw_map)
         self.canvas.bind("<Motion>", self.map_hover)
         self.canvas.bind("<Enter>", self.map_hover)
         self.canvas.bind("<Leave>", self.leave_map)
@@ -160,10 +157,10 @@ class ElementMap:
             self.canvas.bind(f"<ButtonPress-{button}>", self.start_pan)
             self.canvas.bind(f"<B{button}-Motion>", self.pan_map)
             self.canvas.bind(f"<ButtonRelease-{button}>", self.end_pan)
-        tabs = ttk.Notebook(map_panel)
+        self.tabs = tabs = ttk.Notebook(map_panel)
         tabs.pack(fill="x", pady=(8, 0))
-        controls = ttk.Frame(tabs, padding=5)
-        averages_tab = ttk.Frame(tabs, padding=5)
+        self.controls = controls = ttk.Frame(tabs, padding=5)
+        self.averages_tab = averages_tab = ttk.Frame(tabs, padding=5)
         tabs.add(controls, text="Map controls")
         tabs.add(averages_tab, text="Averages")
         map_actions = ttk.Frame(controls)
@@ -179,36 +176,37 @@ class ElementMap:
         self.show_online_contours = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Detailed online contours", variable=self.show_online_contours,
                         command=self.draw_map).pack(anchor="w")
-        self.contour_info = ttk.Label(controls, wraplength=340)
+        self.contour_info = ttk.Label(controls, text="\n", wraplength=340)
         self.contour_info.pack(anchor="w")
         self.show_online_water = tk.BooleanVar(value=True)
         ttk.Checkbutton(controls, text="Detailed online waterways", variable=self.show_online_water,
                         command=self.draw_map).pack(anchor="w")
-        self.water_info = ttk.Label(controls, wraplength=340)
-        self.water_info.pack(anchor="w")
+        self.show_city_detail = tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls, text="Online roads and buildings", variable=self.show_city_detail,
+                        command=self.draw_map).pack(anchor="w")
+        self.map_tile_info = ttk.Label(controls, text="\n", wraplength=340)
+        self.map_tile_info.pack(anchor="w")
         distribution_actions = ttk.Frame(controls)
         distribution_actions.pack(anchor="w", pady=(3, 0))
-        self.clear_button = ttk.Button(distribution_actions, text="Clear distribution",
-                                       command=self.clear_distribution, state="disabled")
-        self.clear_button.pack(side="left")
+        self.draw_button = ttk.Button(distribution_actions, text="Draw IDW", command=self.draw_daily_distribution)
+        self.draw_button.pack(side="left")
         self.play_button = ttk.Button(distribution_actions, text="Play dates", command=self.toggle_playback,
                                       state="disabled")
         self.play_button.pack(side="left", padx=(5, 0))
         self.daily_picker = ttk.Combobox(distribution_actions, state="readonly", width=18)
         self.daily_picker.pack(side="left", padx=(8, 0))
-        self.daily_picker.bind("<<ComboboxSelected>>", self.show_daily_distribution)
-        ttk.Button(distribution_actions, text="Draw IDW", command=self.draw_daily_distribution).pack(
-            side="left", padx=(5, 0))
+        self.daily_picker.bind("<<ComboboxSelected>>", self.overlay_selection_changed)
+        self.clear_button = ttk.Button(distribution_actions, text="Clear IDW", command=self.clear_distribution,
+                                       state="disabled")
+        self.clear_button.pack(side="left", padx=(5, 0))
         average_actions = ttk.Frame(averages_tab)
         average_actions.pack(fill="x")
-        ttk.Button(average_actions, text="Calculate average", command=self.calculate_averages).pack(side="left")
+        ttk.Button(average_actions, text="Calculate", command=self.calculate_averages).pack(side="left")
         ttk.Button(average_actions, text="Clear", command=self.clear_averages).pack(side="left", padx=(5, 0))
         self.average_picker = ttk.Combobox(average_actions, state="readonly", width=18)
         self.average_picker.pack(side="left", padx=(8, 0))
-        self.average_picker.bind("<<ComboboxSelected>>", self.show_average_distribution)
-        ttk.Button(average_actions, text="Draw IDW", command=self.calculate_average_distribution).pack(
-            side="left", padx=(5, 0))
-        self.average_status = ttk.Label(averages_tab, text="Calculate averages, choose an Element, then click Draw IDW.")
+        self.average_picker.bind("<<ComboboxSelected>>", self.overlay_selection_changed)
+        self.average_status = ttk.Label(averages_tab, text="Click Calculate to produce averages and IDW.")
         self.average_status.pack(anchor="w")
         grid = ttk.Frame(averages_tab)
         grid.pack(fill="both", expand=True)
@@ -223,47 +221,76 @@ class ElementMap:
             scrollbar.grid(row=row, column=column, sticky=sticky)
             self.average_tree.configure({axis + "scrollcommand": scrollbar.set})
         self.index_tabs = [IndexTab(tabs, kind, self) for kind in INDEX_SETTINGS]
-        self.legend = ttk.Label(controls, wraplength=350)
-        self.legend.pack(anchor="w", pady=(6, 0))
+        self.duplication_tab = DuplicationTab(tabs, self)
+        legend_frame = ttk.Frame(map_panel)
+        legend_frame.pack(fill="x", pady=(6, 0))
+        self.legend = ttk.Label(legend_frame, text="\n" * 4, wraplength=350)
+        self.legend.pack(anchor="w")
         ttk.Label(controls, text="Map data: Natural Earth · Elevation: GMT Earth Relief").pack(anchor="w", pady=(8, 0))
         ttk.Label(controls, text="OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors",
                   wraplength=340).pack(anchor="w")
 
-        self.records = RecordPanel(form, root, store, self.measurements_changed,
-                                   self.selection_changed, self.calculate_distribution)
+        self.records = RecordPanel(form, root, store, self.measurements_changed, self.selection_changed)
         self.records.reload()
+        self.sync_calculation_elements()
+        self.tabs.bind("<<NotebookTabChanged>>", self.overlay_selection_changed)
+        # Reserve room for multiline status text so it cannot resize the map canvas.
+        root.update_idletasks()
+        tabs.configure(height=max(root.nametowidget(tab).winfo_reqheight() for tab in tabs.tabs()))
+        legend_frame.configure(height=self.legend.winfo_reqheight())
+        legend_frame.pack_propagate(False)
+        for label in (self.contour_info, self.map_tile_info, self.legend):
+            label.configure(text="")
+        self.canvas.bind("<Configure>", self.draw_map)
+        self.schedule_redraw(1)
 
     def sync_calculation_elements(self):
-        elements = self.records.visible_elements()
-        selected = self.records.elements.get(self.records.element_id)
-        self.daily_picker.set(selected.name if selected else "")
-        if elements == self.calculation_elements:
-            return
-        self.calculation_elements = elements
-        self.daily_picker.configure(values=tuple(elements.values()))
-        self.average_picker.configure(values=tuple(elements.values()))
-        average_element = self.average_picker.get().casefold()
-        self.average_picker.set(elements.get(average_element, ""))
+        elements = {element.name.casefold(): element.name for element in self.records.elements.values()}
+        self.calculation_elements = dict(sorted(elements.items()))
+        for picker in (self.daily_picker, self.average_picker):
+            previous = picker.get().casefold()
+            picker.configure(values=tuple(self.calculation_elements.values()))
+            picker.set(self.calculation_elements.get(previous, next(iter(self.calculation_elements.values()), "")))
         for tab in self.index_tabs:
-            tab.clear()
-            tab.sync_elements(elements)
-        if self.averages_loaded:
-            self.calculate_averages()
+            tab.sync_elements(self.calculation_elements)
+        self.refresh_calculate()
 
-    def show_daily_distribution(self, event=None):
+    def active_scope(self):
+        selected = self.tabs.select()
+        if selected == str(self.averages_tab):
+            return "average"
+        if selected == str(self.duplication_tab.frame):
+            return "duplication"
+        return next((tab for tab in self.index_tabs if selected == str(tab.frame)), "daily")
+
+    def selected_overlay_key(self):
+        scope = self.active_scope()
         day = self.records.active_date
-        label = self.daily_picker.get()
-        if day is not None and label:
-            if not self.show_cached_distribution(("daily", label.casefold(), day.isoformat())):
-                self.legend.configure(text=f"No saved IDW for {label} on {day}. Click Draw IDW.")
+        if scope == "daily":
+            return scope, self.daily_picker.get().casefold(), day.isoformat() if day else None
+        if scope == "average":
+            return scope, self.average_picker.get().casefold()
+        if scope == "duplication":
+            return scope, "overlap"
+        return scope, scope.metric_key(), day.isoformat() if day else None
+
+    def overlay_selection_changed(self, event=None):
+        self.stop_playback()
+        if self.active_scope() == "duplication":
+            self.duplication_tab.refresh()
+        self.show_selected_overlay()
+        self.draw_points()
 
     def draw_daily_distribution(self):
-        name = self.daily_picker.get().casefold()
-        element = next((element for element in self.records.elements.values()
-                        if element.point_id == self.records.point_id and element.name.casefold() == name), None)
-        if element is not None:
-            self.clear_distribution()
-            self.calculate_distribution(element)
+        groups = defaultdict(list)
+        for measurement in self.store.load_measurements():
+            groups[measurement.name.casefold(), measurement.recorded_at[:10]].append(measurement)
+        jobs = {
+            ("daily", metric, day): numeric_measurements(readings, metric)
+            for (metric, day), readings in groups.items()
+        }
+        self.stop_playback()
+        self.start_distribution_batch("daily", jobs)
 
     def project(self, longitude, latitude):
         left, top, scale = self.bounds
@@ -326,6 +353,8 @@ class ElementMap:
         canvas.tag_lower(background, text)
 
     def point_tooltip_text(self, point_id):
+        if self.active_scope() == "duplication":
+            return self.duplication_tab.points[point_id].name
         records = self.records
         point = records.points[point_id]
         if self.index_overlay is not None:
@@ -334,7 +363,7 @@ class ElementMap:
             score = "—" if value is None else format(value, ".10g")
             return f"Date: {tab.day}\nPoint: {point.name}\n{tab.title}\n{tab.columns[metric]}: {score}"
         if self.average_selection is not None:
-            _, metric = self.average_selection
+            metric = self.average_selection
             value = self.averages.get((point_id, metric))
             average = "—" if value is None else format(value, ".10g")
             return (f"Period: All dates\nPoint: {point.name}\n"
@@ -351,9 +380,9 @@ class ElementMap:
             element = records.elements[reading.element_id]
             if element.point_id == point_id and (metric is None or element.name.casefold() == metric.casefold()):
                 element_name = element.name
-                timestamp, value = reading.recorded_at, reading.value
+                timestamp, value = reading.recorded_at[:10], reading.value
                 break
-        return f"Date and time: {timestamp}\nPoint: {point.name}\nElement: {element_name}\nValue: {value}"
+        return f"Date: {timestamp}\nPoint: {point.name}\nElement: {element_name}\nValue: {value}"
 
     def project_line(self, line):
         return [pixel for longitude, latitude in line for pixel in self.project(longitude, latitude)]
@@ -524,10 +553,13 @@ class ElementMap:
         else:
             self.request_contours(None)
             self.contour_info.configure(text="")
-        water_labels = self.draw_water(terrain, viewport)
+        online_features = self.online_map_features(viewport)
+        water_labels = self.draw_water(terrain, viewport, online_features)
 
         canvas.create_line(0, 0, 0, 0, state="hidden", tags=("surface-layer",))
         self.draw_surface()
+        if self.show_city_detail.get() and online_features is not None:
+            self.draw_city_detail(online_features, viewport, scale)
         occupied = []
         for minimum_zoom, is_city, _, label, longitude, latitude in self.labels:
             if minimum_zoom > self.zoom:
@@ -550,8 +582,16 @@ class ElementMap:
         canvas = self.canvas
         canvas.delete("points")
         selected = self.records.point_id
-        for identifier, point in self.records.points.items():
-            if not point.located:
+        visible = self.records.date_point_ids
+        points = self.records.points
+        scope = self.active_scope()
+        if scope == "average":
+            visible = points.keys()
+        elif scope == "duplication":
+            points = self.duplication_tab.points
+            selected, visible = None, points.keys()
+        for identifier, point in points.items():
+            if identifier not in visible or not point.located:
                 continue
             x, y = self.project(point.longitude, point.latitude)
             radius = 7 if selected == identifier else 5
@@ -667,20 +707,21 @@ class ElementMap:
         elif self.contour_request and (self.contour_result is None or self.contour_request != self.contour_result[0]):
             self.contour_job = self.root.after(180, self.start_contours)
 
-    def draw_water(self, terrain, viewport):
-        request = tile_request(viewport) if self.show_online_water.get() else None
-        self.request_water(request)
-        result = self.water_result if request and self.water_result and self.water_result[0] == request else None
-        if result is not None and result[1] is not None:
-            self.water_info.configure(text="")
-            return self.draw_online_water(result[1], viewport)
-        if result is not None:
-            caption = "Online waterways unavailable · showing offline water"
-        elif request is not None:
-            caption = "Loading detailed waterways…"
-        else:
-            caption = ""
-        self.water_info.configure(text=caption)
+    def online_map_features(self, viewport):
+        request = tile_request(viewport) if self.show_online_water.get() or self.show_city_detail.get() else None
+        self.request_map_tiles(request)
+        result = self.map_tile_result if request and self.map_tile_result and self.map_tile_result[0] == request else None
+        caption = ""
+        if request is not None and result is None:
+            caption = "Loading online map detail…"
+        elif result is not None and result[1] is None:
+            caption = "Online map detail unavailable"
+        self.map_tile_info.configure(text=caption)
+        return result[1] if result is not None else None
+
+    def draw_water(self, terrain, viewport, online_features):
+        if self.show_online_water.get() and online_features is not None:
+            return self.draw_online_water(online_features, viewport)
         labels = {}
         west, south, east, north = viewport
         for kind, name, shapes, (longitude, latitude) in terrain.water_features(self.zoom, viewport):
@@ -697,18 +738,12 @@ class ElementMap:
     def draw_online_water(self, features, viewport):
         labels = {}
         for kind, name, paths, bounds in features:
-            if not intersects(bounds, viewport):
+            if kind not in {"lake", "river", "label"} or not intersects(bounds, viewport):
                 continue
             west, south, east, north = bounds
             location = (west + east) / 2, (south + north) / 2
             if kind == "lake":
-                # A bridge traversed in both directions keeps holes in the canvas polygon.
-                anchor = paths[0][0]
-                outline = [anchor]
-                for path in paths:
-                    outline.extend(path)
-                    outline.append(anchor)
-                self.canvas.create_polygon(self.project_line(outline), fill="#b4d8e8", outline="")
+                self.draw_tile_polygon(paths, "#b4d8e8")
             elif kind == "river":
                 line = paths[0]
                 self.canvas.create_line(self.project_line(line), fill="#69a6bf")
@@ -717,108 +752,121 @@ class ElementMap:
                 labels.setdefault(name, location)
         return labels
 
-    def request_water(self, request):
-        if request == self.water_request:
+    def draw_tile_polygon(self, paths, color):
+        # A bridge traversed in both directions keeps holes in the canvas polygon.
+        anchor = paths[0][0]
+        outline = [anchor]
+        for path in paths:
+            outline.extend(path)
+            outline.append(anchor)
+        self.canvas.create_polygon(self.project_line(outline), fill=color, outline="")
+
+    def draw_city_detail(self, features, viewport, scale):
+        buildings, local_roads, main_roads = [], [], []
+        for kind, _, paths, bounds in features:
+            if not intersects(bounds, viewport):
+                continue
+            west, south, east, north = bounds
+            size = max(east - west, north - south) * scale
+            if kind == "building" and size >= 2:
+                buildings.append(paths)
+            elif kind == "local road" and scale >= 35:
+                local_roads.append(paths[0])
+            elif kind == "main road":
+                main_roads.append(paths[0])
+
+        for paths in buildings:
+            self.draw_tile_polygon(paths, "#8a7771")
+        for line in local_roads:
+            self.canvas.create_line(self.project_line(line), fill="#f8f5ed")
+        for line in main_roads:
+            self.canvas.create_line(self.project_line(line), fill="#e0a757", width=2)
+
+    def request_map_tiles(self, request):
+        if request == self.map_tile_request:
             return
-        self.water_request = request
-        if self.water_job is not None:
-            self.root.after_cancel(self.water_job)
-            self.water_job = None
-        if request is None and self.water_result and self.water_result[1] is None:
-            self.water_result = None
-        self.queue_water()
+        self.map_tile_request = request
+        if self.map_tile_job is not None:
+            self.root.after_cancel(self.map_tile_job)
+            self.map_tile_job = None
+        if request is None and self.map_tile_result and self.map_tile_result[1] is None:
+            self.map_tile_result = None
+        self.queue_map_tiles()
 
-    def queue_water(self):
-        if self.water_request and self.water_future is None and (
-                self.water_result is None or self.water_result[0] != self.water_request):
-            self.water_job = self.root.after(160, self.start_water)
+    def queue_map_tiles(self):
+        if self.map_tile_request and self.map_tile_future is None and (
+                self.map_tile_result is None or self.map_tile_result[0] != self.map_tile_request):
+            self.map_tile_job = self.root.after(160, self.start_map_tiles)
 
-    def start_water(self):
-        self.water_job = None
-        request = self.water_request
+    def start_map_tiles(self):
+        self.map_tile_job = None
+        request = self.map_tile_request
         if request is None:
             return
         future = Future()
-        self.water_future = future
+        self.map_tile_future = future
 
         def fetch():
             try:
-                future.set_result(load_water(*request))
+                future.set_result(load_map_tiles(*request))
             except Exception as error:
                 future.set_exception(error)
 
         Thread(target=fetch, daemon=True).start()
-        self.root.after(75, self.finish_water, request, future)
+        self.root.after(75, self.finish_map_tiles, request, future)
 
-    def finish_water(self, request, future):
+    def finish_map_tiles(self, request, future):
         if not future.done():
-            self.root.after(75, self.finish_water, request, future)
+            self.root.after(75, self.finish_map_tiles, request, future)
             return
-        self.water_future = None
-        if request == self.water_request:
+        self.map_tile_future = None
+        if request == self.map_tile_request:
             try:
                 data = future.result()
             except Exception:
                 data = None
-            self.water_result = (request, data)
+            self.map_tile_result = (request, data)
             self.draw_map()
         else:
-            self.queue_water()
+            self.queue_map_tiles()
 
     def selection_changed(self):
+        if self.project_id != self.store.project_id:
+            for tab in self.index_tabs:
+                tab.switch_project(self.project_id, self.store.project_id)
+            self.project_id = self.store.project_id
+            self.measurements_changed(project_switched=True)
         self.canvas.delete("point-tooltip")
-        self.sync_calculation_elements()
-        if self.map_selection != self.records.point_id:
-            self.map_selection = self.records.point_id
-            self.draw_points()
-        selection = (self.records.point_id, self.records.element_id, self.measurement_revision,
-                     self.records.active_date)
-        if selection != self.distribution_selection:
-            self.distribution_selection = selection
-            if not self.playback_selecting and self.average_selection is None and self.index_overlay is None:
-                self.stop_playback()
-                self.clear_surface()
-                self.distribution_job = self.root.after(120, self.calculate_distribution)
-        self.refresh_calculate()
+        selection = self.records.active_date, self.records.point_id, self.records.element_id
+        old = self.record_selection
+        self.record_selection = selection
+        if old == selection:
+            return
+        if self.playback_days is None:
+            element = self.records.elements.get(self.records.element_id)
+            if element and old is not None and old[:2] == selection[:2] and old[2] != selection[2]:
+                self.daily_picker.set(self.calculation_elements.get(element.name.casefold(), element.name))
+            self.show_selected_overlay()
+        self.draw_points()
+
+    def playback_dates(self):
+        metric = self.daily_picker.get().casefold()
+        return sorted(date.fromisoformat(key[2]) for key in self.distribution_cache if key[:2] == ("daily", metric))
 
     def refresh_calculate(self):
-        element_id = self.records.element_id
-        point = self.records.points.get(self.records.point_id)
-        eligible = (point is not None and point.located and element_id is not None
-                    and self.records.active_date is not None)
-        can_calculate = eligible and not self.pending and self.playback_days is None
-        self.records.calculate_button.state(["!disabled"] if can_calculate else ["disabled"])
-        self.play_button.state(["!disabled"] if eligible else ["disabled"])
+        self.draw_button.state(["!disabled"] if self.calculation_elements and "daily" not in self.distribution_batches
+                               else ["disabled"])
+        self.play_button.state(["!disabled"] if self.playback_days is not None or len(self.playback_dates()) >= 2
+                               else ["disabled"])
 
     def toggle_playback(self):
         if self.playback_days is not None:
             self.stop_playback()
             return
-        element = self.records.elements.get(self.records.element_id)
-        if element is None:
-            return
-        by_day = {}
-        for measurement in self.store.load_measurements():
-            if measurement.name.casefold() == element.name.casefold():
-                day = date.fromisoformat(measurement.recorded_at[:10])
-                by_day.setdefault(day, []).append(measurement)
-        days, values = [], []
-        for day, measurements in sorted(by_day.items()):
-            readings = numeric_measurements(measurements, element.name)
-            points = self.records.points
-            located = {identifier: value for identifier, value in readings.items() if points[identifier].located}
-            coordinates = {(points[identifier].latitude, (points[identifier].longitude + 180) % 360)
-                           for identifier in located}
-            if len(coordinates) >= 2:
-                days.append(day)
-                values.extend(located.values())
+        days = self.playback_dates()
         if len(days) < 2:
-            self.records.status.set("Playback needs at least two dates with numeric readings at two locations each.")
             return
-        self.clear_surface()
-        self.records.status.set("")
         self.playback_days = iter(days)
-        self.playback_limits = min(values), max(values)
         self.play_button.configure(text="Stop playback")
         self.advance_playback()
 
@@ -828,18 +876,15 @@ class ElementMap:
         if day is None:
             self.stop_playback()
             return
-        self.playback_selecting = True
-        try:
-            self.records.set_date(day)
-        finally:
-            self.playback_selecting = False
-        self.calculate_distribution()
+        self.records.set_date(day)
+        self.show_selected_overlay()
+        self.playback_job = self.root.after(850, self.advance_playback)
 
     def stop_playback(self):
         if self.playback_job is not None:
             self.root.after_cancel(self.playback_job)
             self.playback_job = None
-        self.playback_days = self.playback_limits = None
+        self.playback_days = None
         self.play_button.configure(text="Play dates")
         self.refresh_calculate()
 
@@ -848,17 +893,9 @@ class ElementMap:
         self.clear_surface()
 
     def calculate_averages(self):
-        self.invalidate_distributions("average")
-        self.averages_loaded = True
-        tree = self.average_tree
-        selection = tree.selection()
-        if self.average_selection is not None:
-            self.clear_surface()
         self.average_metrics = self.calculation_elements.copy()
-        self.averages = average_measurements(
-            reading for reading in self.store.load_measurements()
-            if reading.name.casefold() in self.average_metrics
-        )
+        self.averages = average_measurements(self.store.load_measurements())
+        tree = self.average_tree
         columns = tuple(f"element:{metric}" for metric in self.average_metrics)
         tree.configure(columns=("point", *columns))
         tree.column("point", width=120, stretch=False)
@@ -873,224 +910,173 @@ class ElementMap:
         tree.set_sort_columns({"point": ("Point", str.casefold),
                                **{column: (title, numeric_value)
                                   for column, title in zip(columns, self.average_metrics.values())}})
-        self.average_status.configure(text="Choose an Element and click Draw IDW."
-                                      if self.averages else "No numeric readings to average.")
-        if selection and tree.exists(selection[0]):
-            tree.selection_set(selection[0])
-            tree.focus(selection[0])
+        jobs = defaultdict(dict)
+        for (point_id, metric), value in self.averages.items():
+            jobs["average", metric][point_id] = value
+        self.start_distribution_batch("average", jobs)
 
     def clear_averages(self):
         self.invalidate_distributions("average")
-        if self.average_selection is not None:
-            self.clear_surface()
-        self.averages_loaded = False
         self.averages.clear()
         self.average_metrics.clear()
-        self.average_picker.set("")
-        self.average_status.configure(text="Calculate averages, choose an Element, then click Draw IDW.")
+        self.average_status.configure(text="Click Calculate to produce averages and IDW.")
         tree = self.average_tree
         if children := tree.get_children():
             tree.delete(*children)
         tree.configure(columns=("point",))
         tree.set_sort_columns({"point": ("Point", str.casefold)})
-
-    def show_average_distribution(self, event=None):
-        label = self.average_picker.get()
-        if label and not self.show_cached_distribution(("average", label.casefold())):
-            self.average_status.configure(text=f"No saved IDW for {label}. Click Draw IDW.")
-
-    def calculate_average_distribution(self):
-        metric = self.average_picker.get().casefold()
-        if metric not in self.calculation_elements:
-            self.average_status.configure(text="Choose an Element to draw its IDW.")
-            return
-        if not self.averages_loaded:
-            self.average_status.configure(text="Click Calculate average before drawing IDW.")
-            return
-        points = self.records.points.copy()
-        values = {identifier: value for (identifier, name), value in self.averages.items()
-                  if name == metric and points[identifier].located}
-        self.clear_distribution()
-        locations = {(points[key].latitude, (points[key].longitude + 180) % 360) for key in values}
-        label = self.average_metrics[metric]
-        if len(locations) < 2:
-            self.average_status.configure(text=f"{label} needs averages at two or more distinct map locations.")
-            return
-        center = self.records.point_id if self.records.point_id in values else next(iter(values))
-        self.average_selection = (center, metric)
-        self.average_status.configure(text=f"All dates · Drawing {label} IDW…")
-        self.start_distribution(lambda: calculate_value_surface(points, values, center),
-                                points[center].name, label, "All dates average", ("average", metric))
-
-    def calculate_distribution(self, element=None):
-        if self.distribution_job is not None:
-            self.root.after_cancel(self.distribution_job)
-            self.distribution_job = None
-        if element is None:
-            element = self.records.elements.get(self.records.element_id)
-        derived_overlay = self.average_selection is not None or self.index_overlay is not None
-        if (self.pending and not derived_overlay) or element is None or self.records.active_date is None:
-            return
-        if derived_overlay:
+        if self.active_scope() == "average":
             self.clear_surface()
-        point = self.records.points.get(element.point_id)
-        if point is None or not point.located:
-            self.legend.configure(text="Set coordinates on the selected Point to show IDW.")
-            return
-        point_id, metric = element.point_id, element.name
-        day = self.records.active_date.isoformat()
-        points = self.records.points.copy()
-        measurements = [reading for reading in self.store.load_measurements() if reading.recorded_at[:10] == day]
-        self.daily_overlay_metric = metric
-        cache_key = ("daily", metric.casefold(), day) if self.playback_days is None else None
-        self.start_distribution(lambda: calculate_surface(points, measurements, point_id, metric,
-                                                          require_selected=False),
-                                point.name, metric, cache_key=cache_key)
 
-    def draw_index(self, tab):
-        metric = tab.metric_key()
-        if metric is None:
-            return
-        label = tab.columns[metric]
-        self.clear_distribution()
-        if tab.references.get(label.casefold()) is None:
-            tab.status.set(f"{label} has no reference value. Enter one under Reference values…")
-            return
-        if tab.kind == "enrichment" and tab.sample_fe.get(label.casefold()) is None:
-            tab.status.set(f"Enter Sample Fe (%) for {label} under Reference values…")
-            return
-        if tab.day is None:
-            tab.status.set("Click Calculate before drawing IDW.")
-            return
-        points = self.records.points.copy()
-        values = {point_id: scores[metric] for point_id, scores in tab.results.items()
-                  if metric in scores and points[point_id].located}
-        locations = {(points[point_id].latitude, (points[point_id].longitude + 180) % 360)
-                     for point_id in values}
-        if len(locations) < 2:
-            tab.status.set(f"{label} needs results at two or more distinct map locations.")
-            return
-        selection = tab.tree.selection()
-        center = int(selection[0]) if selection else self.records.point_id
-        if center not in values:
-            center = next(iter(values))
-        self.index_overlay = tab, metric
-        tab.status.set(f"{tab.day} · Drawing {label} IDW…")
-        self.start_distribution(lambda: calculate_value_surface(points, values, center), tab.title, label,
-                                tab.day, (tab, metric))
+    def calculate_index_overlays(self, tab):
+        jobs = defaultdict(dict)
+        for point_id, scores in tab.results.items():
+            for metric, value in scores.items():
+                jobs[tab, metric, tab.day][point_id] = value
+        self.start_distribution_batch(tab, jobs)
 
     def invalidate_distributions(self, scope):
+        if pending := self.distribution_batches.pop(scope, None):
+            pending.set()
+        self.distribution_summary.pop(scope, None)
         for key in tuple(self.distribution_cache):
             if key[0] == scope:
                 del self.distribution_cache[key]
 
-    def show_cached_distribution(self, key):
-        self.clear_distribution()
-        cached = self.distribution_cache.get(key)
-        if cached is None:
-            return False
-        future, point_name, label, period, average, index, daily = cached
-        if not future.done() or future.exception() is not None:
-            return False
-        self.average_selection, self.index_overlay, self.daily_overlay_metric = average, index, daily
-        self.show_distribution(future, point_name, label, self.measurement_revision,
-                               self.distribution_request, period)
-        return True
+    @staticmethod
+    def build_distribution_batch(points, jobs, cancelled):
+        prepared = {}
+        limits = {}
+        for key, readings in jobs.items():
+            values = {identifier: value for identifier, value in readings.items() if points[identifier].located}
+            locations = {(points[key].latitude, (points[key].longitude + 180) % 360) for key in values}
+            if len(locations) < 2:
+                continue
+            prepared[key] = values
+            if key[0] == "daily":
+                low, high = limits.get(key[1], (math.inf, -math.inf))
+                limits[key[1]] = min(low, min(values.values())), max(high, max(values.values()))
 
-    def start_distribution(self, build_surface, point_name, metric, period=None, cache_key=None):
-        self.distribution_request += 1
-        request = self.distribution_request
-        self.pending = True
-        self.refresh_calculate()
-        if self.surface is None:
-            self.legend.configure(text=f"Calculating {metric} · {period or self.records.active_date}…")
+        outputs, errors = {}, []
+        for key, values in prepared.items():
+            if cancelled.is_set():
+                break
+            try:
+                surface = calculate_value_surface(points, values, next(iter(values)))
+                low, high = limits[key[1]] if key[0] == "daily" else (surface.minimum, surface.maximum)
+                outputs[key] = ElementMap.encode_surface(surface, low, high)
+            except Exception as error:
+                errors.append(str(error))
+        return outputs, errors
+
+    def start_distribution_batch(self, scope, jobs):
+        points = self.records.points.copy()
+        self.start_overlay_work(scope, lambda cancelled: self.build_distribution_batch(points, jobs, cancelled))
+
+    @staticmethod
+    def encode_surface(surface, low, high):
+        colors = tuple(b"".join(raster_color(value, low, high) for value in row) for row in surface.rows)
+        return replace(surface, rows=[]), colors, low, high
+
+    def start_overlay_work(self, scope, build):
+        self.invalidate_distributions(scope)
+        token = Event()
+        self.distribution_batches[scope] = token
         future = Future()
-        if cache_key is not None:
-            self.distribution_cache[cache_key] = (future, point_name, metric, period, self.average_selection,
-                                                  self.index_overlay, self.daily_overlay_metric)
-        color_limits = self.playback_limits
 
         def calculate():
             try:
-                surface = build_surface()
-                minimum, maximum = color_limits or (surface.minimum, surface.maximum)
-                colors = [[raster_color(value, minimum, maximum) for value in row]
-                          for row in surface.rows]
-                future.set_result((surface, colors, minimum, maximum))
+                future.set_result(build(token))
             except Exception as error:
-                future.set_exception(error)
+                future.set_result(({}, [str(error)]))
 
         Thread(target=calculate, daemon=True).start()
-        self.root.after(75, self.show_distribution, future, point_name, metric,
-                        self.measurement_revision, request, period)
+        if self.active_scope() == scope:
+            self.show_selected_overlay()
+        self.refresh_calculate()
+        self.root.after(75, self.finish_distribution_batch, scope, token, future)
 
-    def show_distribution(self, future, point_name, metric, revision, request, period=None):
-        if request != self.distribution_request or revision != self.measurement_revision:
+    def finish_distribution_batch(self, scope, token, future):
+        if self.distribution_batches.get(scope) is not token:
             return
         if not future.done():
-            self.root.after(75, self.show_distribution, future, point_name, metric, revision, request, period)
+            self.root.after(75, self.finish_distribution_batch, scope, token, future)
             return
-        self.pending = False
-        self.refresh_calculate()
-        try:
-            surface, colors, minimum, maximum = future.result()
-        except Exception as error:
-            if self.index_overlay is not None:
-                self.index_overlay[0].status.set(str(error))
-            if self.average_selection is not None:
-                self.average_status.configure(text=str(error))
-            self.clear_distribution()
-            self.legend.configure(text=f"{metric} · {period or self.records.active_date}: {error}")
-            return
-        focus = (period is not None or self.playback_days is not None) and self.surface is None and self.zoom == 1
-        self.surface = surface
-        self.surface_colors = colors
-        if self.index_overlay is not None:
-            tab, _ = self.index_overlay
-            tab.status.set(f"{tab.day} · {metric} IDW · {surface.samples} locations")
-        if self.average_selection is not None:
-            self.average_status.configure(text=f"All dates · {metric} IDW · {surface.samples} locations")
-        limits = f"Blue {minimum:g} → Red {maximum:g}" if minimum != maximum else f"Constant value {minimum:g}"
-        self.surface_caption = (f"{point_name} · {metric} · {period or self.records.active_date}\n"
-                                f"{surface.engine} | {surface.samples} locations\n{limits}")
-        self.legend.configure(text=self.surface_caption)
-        self.clear_button.state(["!disabled"])
-        if focus:
-            self.focus_surface(surface)
+        del self.distribution_batches[scope]
+        outputs, errors = future.result()
+        self.distribution_cache.update(outputs)
+        if outputs:
+            summary = f"{len(outputs)} IDW overlays ready."
+            if errors:
+                summary += f" {len(errors)} calculations failed."
         else:
-            self.canvas.delete("distribution")
-            self.draw_surface()
-        if self.playback_days is not None and self.playback_job is None:
-            self.playback_job = self.root.after(850, self.advance_playback)
+            summary = errors[0] if errors else "IDW needs values at two or more distinct locations."
+        self.distribution_summary[scope] = summary
+        if scope != "duplication" and self.active_scope() == scope and self.selected_overlay_key() not in outputs:
+            day = self.records.active_date
+            day_key = day.isoformat() if day else None
+            first = next((key for key in outputs if len(key) == 2 or key[2] == day_key), None)
+            if first is not None:
+                metric = first[1]
+                if scope == "daily":
+                    self.daily_picker.set(self.calculation_elements[metric])
+                elif scope == "average":
+                    self.average_picker.set(self.average_metrics[metric])
+                else:
+                    scope.metric.set(scope.columns[metric])
+        if self.active_scope() == scope:
+            self.show_selected_overlay()
+        self.refresh_calculate()
 
-    def focus_surface(self, surface):
-        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        base_scale = min(width / 360, height / 180)
-        scale = min(width * 0.8 / (surface.east - surface.west),
-                    height * 0.8 / (surface.north - surface.south))
-        self.zoom = max(1, min(65536, scale / base_scale))
-        scale = self.zoom * base_scale
-        longitude = ((surface.west + surface.east) / 2 + 180) % 360 - 180
-        self.offset = (-longitude * scale, (surface.south + surface.north) / 2 * scale)
-        self.draw_map()
+    def show_selected_overlay(self):
+        self.clear_surface()
+        key = self.selected_overlay_key()
+        scope, metric = key[:2]
+        cached = self.distribution_cache.get(key)
+        if cached is None:
+            if scope in self.distribution_batches:
+                self.legend.configure(text="Calculating IDW overlays...")
+            elif scope in self.distribution_summary:
+                self.legend.configure(text=f"No IDW for this selection. {self.distribution_summary[scope]}")
+            self.refresh_calculate()
+            return
+
+        if scope == "daily":
+            label = self.calculation_elements[metric]
+            self.daily_overlay_metric = label
+            period = key[2]
+        elif scope == "average":
+            label = self.average_metrics[metric]
+            self.average_selection = metric
+            period = "All dates average"
+        elif scope == "duplication":
+            label = "Duplication"
+            dates = len(self.duplication_tab.selected_dates())
+            period = f"{dates} selected date" + ("s" if dates != 1 else "")
+        else:
+            label = scope.columns[metric]
+            self.index_overlay = scope, metric
+            period = f"{scope.title} \u00b7 {key[2]}"
+        self.surface, self.surface_colors, low, high = cached
+        limits = f"Blue {low:g} \u2192 Red {high:g}" if low != high else f"Constant value {low:g}"
+        if scope == "duplication":
+            limits = "Blue: lower combined score · Red: higher combined score"
+        self.legend.configure(text=f"{label} \u00b7 {period}\n{self.surface.engine} | {self.surface.samples} locations\n{limits}")
+        self.clear_button.state(["!disabled"] if scope == "daily" else ["disabled"])
+        self.draw_surface()
+        self.refresh_calculate()
 
     def clear_surface(self):
-        self.distribution_request += 1
         self.average_selection = None
         self.index_overlay = None
         self.daily_overlay_metric = None
-        self.canvas.delete("point-tooltip")
-        if self.distribution_job is not None:
-            self.root.after_cancel(self.distribution_job)
-            self.distribution_job = None
-        self.pending = False
         self.surface = None
-        self.surface_colors = []
+        self.surface_colors = ()
+        self.surface_images = []
+        self.canvas.delete("point-tooltip")
+        self.canvas.delete("distribution")
         self.legend.configure(text="")
         self.clear_button.state(["disabled"])
-        self.canvas.delete("distribution")
-        self.surface_images = []
-        self.refresh_calculate()
 
     def draw_surface(self):
         self.surface_images = []
@@ -1107,9 +1093,9 @@ class ElementMap:
             y0, y1 = math.ceil(max(0, world_top, top)), math.ceil(min(canvas.winfo_height(), world_bottom, bottom))
             if x1 <= x0 or y1 <= y0:
                 continue
-            columns = [int((x - left) * len(rows[0]) / (right - left)) for x in range(x0, x1)]
+            columns = [4 * int((x - left) * (len(rows[0]) // 4) / (right - left)) for x in range(x0, x1)]
             row_indices = [int((y - top) * len(rows) / (bottom - top)) for y in range(y0, y1)]
-            pixel_rows = {index: b"".join(rows[index][column] for column in columns)
+            pixel_rows = {index: b"".join(rows[index][column:column + 4] for column in columns)
                           for index in set(row_indices)}
             data = png_image(x1 - x0, y1 - y0, (pixel_rows[index] for index in row_indices))
             image = tk.PhotoImage(master=canvas, data=data, format="png")
@@ -1118,27 +1104,31 @@ class ElementMap:
         canvas.tag_lower("distribution", "surface-layer")
 
     def pick_location(self, event):
+        if self.active_scope() == "duplication" and self.records.coordinates is None:
+            return
         if self.records.coordinates is None:
             # Hit-test the click itself; Tk's current item can be lost after a redraw.
             point_id = self.point_at(event.x, event.y)
             if point_id is not None:
-                self.records.select_point(point_id)
+                if point_id in self.records.date_point_ids:
+                    self.records.select_point(point_id)
                 return
         longitude, latitude = self.unproject(event.x, event.y)
         if -180 <= longitude <= 180 and -90 <= latitude <= 90:
             self.records.pick_coordinates(latitude, longitude)
 
-    def measurements_changed(self):
-        self.measurement_revision += 1
-        self.distribution_cache.clear()
+    def measurements_changed(self, *, project_switched=False):
+        self.stop_playback()
+        self.invalidate_distributions("daily")
+        self.clear_averages()
         for tab in self.index_tabs:
-            if tab.day is not None:
-                tab.clear()
-        self.selection_changed()
-        if self.averages_loaded:
-            self.calculate_averages()
+            tab.clear()
+        self.clear_surface()
+        self.sync_calculation_elements()
+        self.duplication_tab.refresh(None if project_switched else self.store.project_id)
+        if self.active_scope() == "duplication":
+            self.show_selected_overlay()
         self.schedule_redraw(1)
-
 
 
 def main():

@@ -1,6 +1,7 @@
 import unittest
 from concurrent.futures import Future
 from datetime import date
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,91 +21,105 @@ class SelectionTests(unittest.TestCase):
         app.refresh_calculate = Mock()
         app.draw_points = Mock()
         app.sync_calculation_elements = Mock()
-        app.records = SimpleNamespace(point_id=1, element_id=10, active_date=date(2026, 1, 1))
-        app.playback_selecting = False
+        app.records = SimpleNamespace(point_id=1, element_id=10, active_date=date(2026, 1, 1),
+                                      elements={10: Element(1, "As")})
+        app.store = Mock(project_id=1)
+        app.project_id = 1
+        app.playback_days = None
         app.stop_playback = Mock()
-        app.map_selection = 1
-        app.distribution_selection = (1, 9, 0)
+        app.record_selection = None
         app.average_selection = None
         app.index_overlay = None
-        app.distribution_request = 1
-        app.distribution_job = None
-        app.measurement_revision = 0
-        app.pending = True
+        app.distribution_cache = {}
+        app.distribution_batches = {}
+        app.distribution_summary = {}
+        app.calculation_elements = {"as": "As", "cr": "Cr"}
+        app.daily_picker = Mock()
+        app.daily_picker.get.return_value = "As"
+        app.active_scope = Mock(return_value="daily")
         app.surface = object()
+        app.draw_surface = Mock()
         return app
 
-    def test_selection_clears_old_overlay_and_rejects_old_result(self):
+    def test_element_selection_without_an_overlay_never_calculates(self):
         app = self.make_app()
         app.selection_changed()
         self.assertIsNone(app.surface)
-        self.assertFalse(app.pending)
-        app.root.after.assert_called_once_with(120, app.calculate_distribution)
-        future = Future()
-        future.set_result(object())
-        app.show_distribution(future, 'Point', 'As', 0, 1)
-        self.assertIsNone(app.surface)
-        app.selection_changed()
-        self.assertEqual(app.root.after.call_count, 1)
-
-    def test_clear_invalidates_pending_result(self):
-        app = self.make_app()
-        app.distribution_job = 'scheduled'
-        app.clear_surface()
-        app.root.after_cancel.assert_called_once_with('scheduled')
-        app.show_distribution(Future(), 'Point', 'As', 0, 1)
         app.root.after.assert_not_called()
+
+    def test_invalidated_batch_cannot_restore_old_project_data(self):
+        app = self.make_app()
+        token = Event()
+        app.distribution_batches["daily"] = token
+        app.invalidate_distributions("daily")
+        self.assertTrue(token.is_set())
+        future = Future()
+        future.set_result(({("daily", "as", "2026-01-01"): object()}, []))
+        app.finish_distribution_batch("daily", token, future)
+        self.assertEqual(app.distribution_cache, {})
+
+    def test_showing_idw_preserves_the_current_map_view(self):
+        for zoom, offset in ((1, (0, 0)), (8, (-250, 120))):
+            with self.subTest(zoom=zoom):
+                app = self.make_app()
+                app.zoom, app.offset = zoom, offset
+                app.draw_map = Mock()
+                surface = SimpleNamespace(engine="Python", samples=2)
+                app.distribution_cache["daily", "as", "2026-01-01"] = surface, (), 1, 2
+                app.show_selected_overlay()
+                self.assertEqual((app.zoom, app.offset), (zoom, offset))
+                self.assertIs(app.surface, surface)
+                app.draw_surface.assert_called_once_with()
+                app.draw_map.assert_not_called()
+
+    def test_switching_tabs_displays_only_that_tabs_cached_overlay(self):
+        app = self.make_app()
+        app.average_picker = Mock()
+        app.average_picker.get.return_value = "As"
+        app.average_metrics = {"as": "As"}
+        daily = SimpleNamespace(engine="Python", samples=2)
+        average = SimpleNamespace(engine="Python", samples=3)
+        app.distribution_cache = {
+            ("daily", "as", "2026-01-01"): (daily, (), 1, 2),
+            ("average", "as"): (average, (), 1, 2),
+        }
+        app.show_selected_overlay()
+        self.assertIs(app.surface, daily)
+        app.active_scope.return_value = "average"
+        app.overlay_selection_changed()
+        self.assertIs(app.surface, average)
+        app.average_picker.get.return_value = "Cr"
+        app.overlay_selection_changed()
+        self.assertIsNone(app.surface)
+        app.root.after.assert_not_called()
+
+    def test_draw_idw_queues_each_date_and_element(self):
+        app = self.make_app()
+        app.start_distribution_batch = Mock()
+        app.store.load_measurements.return_value = [
+            Measurement(1, "2026-01-01", "As", "2"),
+            Measurement(2, "2026-01-01", "Cr", "3"),
+            Measurement(3, "2026-01-02", "As", "4"),
+        ]
+        app.draw_daily_distribution()
+        app.start_distribution_batch.assert_called_once_with("daily", {
+            ("daily", "as", "2026-01-01"): {1: 2},
+            ("daily", "cr", "2026-01-01"): {2: 3},
+            ("daily", "as", "2026-01-02"): {3: 4},
+        })
 
     def test_average_tooltip_uses_mapped_element_for_hovered_point(self):
         app = self.make_app()
         app.records.points = {1: Point("soil-1", 45, 99), 2: Point("soil-2", 46, 100)}
         app.records.elements = {10: Element(1, "Cr")}
-        app.average_selection = (1, "as")
+        app.average_selection = "as"
         app.average_metrics = {"as": "As"}
         app.averages = {(1, "as"): 14.8, (2, "as"): 11.5}
-        app.selection_changed()
         self.assertEqual(app.point_tooltip_text(2), "Period: All dates\nPoint: soil-2\nElement: As\nAverage: 11.5")
-        app.root.after.assert_not_called()
-
-    @patch("app.calculate_value_surface")
-    def test_average_draw_maps_that_element_across_points(self, calculate_surface):
-        app = self.make_app()
-        app.records.points = {1: Point("soil-1", 45, 99), 2: Point("soil-2", 46, 100)}
-        app.average_metrics = {"as": "As", "cr": "Cr"}
-        app.calculation_elements = app.average_metrics
-        app.averages = {(1, "as"): 14.8, (2, "as"): 11.5, (1, "cr"): 50.75}
-        app.averages_loaded = True
-        app.average_picker = Mock()
-        app.average_picker.get.return_value = "As"
-        app.average_status = Mock()
-        app.clear_distribution = Mock()
-        app.start_distribution = Mock()
-        app.calculate_average_distribution()
-        build_surface, point, metric, period, cache_key = app.start_distribution.call_args.args
-        self.assertEqual((point, metric, period), ("soil-1", "As", "All dates average"))
-        self.assertEqual(cache_key, ("average", "as"))
-        build_surface()
-        calculate_surface.assert_called_once_with(app.records.points, {1: 14.8, 2: 11.5}, 1)
-
-    def test_dropdown_restores_cached_overlay_without_drawing_new_idw(self):
-        app = self.make_app()
-        app.average_picker = Mock()
-        app.average_picker.get.return_value = "As"
-        app.average_status = Mock()
-        app.clear_distribution = Mock()
-        app.show_distribution = Mock()
-        app.calculate_average_distribution = Mock()
-        future = Future()
-        future.set_result(object())
-        app.distribution_cache = {("average", "as"): (future, "soil-1", "As", "All dates average",
-                                                       (1, "as"), None, None)}
-        app.show_average_distribution()
-        app.show_distribution.assert_called_once()
-        app.calculate_average_distribution.assert_not_called()
-        self.assertEqual(app.average_selection, (1, "as"))
 
     def test_point_change_preserves_element_name(self):
         panel = RecordPanel.__new__(RecordPanel)
+        panel.active_date = date(2026, 1, 1)
         panel.point_id = 1
         panel.element_id = 11
         panel.elements = {11: Element(1, 'Cr'), 20: Element(2, 'As'), 21: Element(2, 'cr')}
@@ -117,7 +132,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_marker_click_uses_position_not_current_tag(self):
         app = self.make_app()
-        app.records = Mock(coordinates=None)
+        app.records = Mock(coordinates=None, date_point_ids={2})
         app.canvas.find_overlapping.return_value = (4, 5)
         app.canvas.gettags.return_value = ('point-2', 'points')
         app.pick_location(SimpleNamespace(x=100, y=200))

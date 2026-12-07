@@ -132,7 +132,7 @@ class RecordList:
 
 
 class RecordPanel:
-    def __init__(self, parent, root, store, on_change, on_selection, calculate):
+    def __init__(self, parent, root, store, on_change, on_selection):
         self.root = root
         self.store = store
         self.on_change = on_change
@@ -144,8 +144,19 @@ class RecordPanel:
         self.last_coordinates = ""
         self.active_date = self.date_id = None
         parent.columnconfigure(0, weight=1)
-        ttk.Button(parent, text="Import spreadsheet…", command=self.import_spreadsheet).grid(
-            row=0, column=0, sticky="e", pady=(0, 6))
+        projects = ttk.LabelFrame(parent, text="Project", padding=5)
+        projects.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        projects.columnconfigure(0, weight=1)
+        self.project_picker = ttk.Combobox(projects, state="readonly", width=17)
+        self.project_picker.grid(row=0, column=0, sticky="ew")
+        self.project_picker.bind("<<ComboboxSelected>>", self.project_selected)
+        ttk.Button(projects, text="New", command=lambda: self.edit_project(False)).grid(row=0, column=1)
+        ttk.Button(projects, text="Edit", command=self.edit_project).grid(row=0, column=2)
+        self.project_description = ttk.Label(projects, wraplength=250)
+        self.project_description.grid(row=1, column=0, columnspan=3, sticky="w")
+        ttk.Button(projects, text="Import spreadsheet...", command=self.import_spreadsheet).grid(
+            row=2, column=0, columnspan=3, sticky="e", pady=(3, 0))
+        self.sync_projects()
         for row in range(1, 5):
             parent.rowconfigure(row, weight=1)
         self.date_list = RecordList(
@@ -161,7 +172,7 @@ class RecordPanel:
             (lambda: self.edit_element(False), self.edit_element, self.delete_element), self.element_selected,
         )
         self.value_list = RecordList(
-            parent, "Values", (("date", "Date and time", 145), ("value", "Value", 110)),
+            parent, "Values", (("date", "Date", 145), ("value", "Value", 110)),
             (None, self.edit_value, None), self.value_selected,
         )
         self.show_all_elements = tk.BooleanVar(master=root)
@@ -174,27 +185,68 @@ class RecordPanel:
         footer.grid(row=5, column=0, sticky="ew")
         self.status = tk.StringVar()
         ttk.Label(footer, textvariable=self.status, wraplength=255).pack(side="left", fill="x", expand=True)
-        self.calculate_button = ttk.Button(footer, text="Calculate", command=calculate, state="disabled")
-        self.calculate_button.pack(side="right")
 
-    def reload(self, point_id=None, element_id=None, reading_id=None):
+    def sync_projects(self):
+        self.projects = self.store.load_projects()
+        self.project_keys = tuple(self.projects)
+        self.project_picker.configure(values=tuple(project.name for project in self.projects.values()))
+        self.project_picker.current(self.project_keys.index(self.store.project_id))
+        self.project_description.configure(text=self.projects[self.store.project_id].description)
+
+    def project_selected(self, event=None):
+        identifier = self.project_keys[self.project_picker.current()]
+        if self.editor is not None:
+            self.sync_projects()
+            self.editor.lift()
+            return
+        if identifier != self.store.project_id:
+            self.store.project_id = identifier
+            self.date_id = None
+            self.last_coordinates = ""
+            self.status.set("")
+            self.sync_projects()
+            self.reload()
+
+    def edit_project(self, edit=True):
+        identifier = self.store.project_id if edit else None
+        project = self.projects.get(identifier)
+
+        def save(name, description):
+            self.store.project_id = self.store.save_project(name, description, identifier)
+            if not edit:
+                self.date_id = None
+                self.last_coordinates = ""
+            self.sync_projects()
+            return self.point_id if edit else None, self.element_id if edit else None, None
+
+        self.open_editor("Edit Project" if edit else "New Project",
+                         (("Name", project.name if project else ""),
+                          ("Description", project.description if project else "")), save,
+                         notify_change=False)
+
+    def reload(self, point_id=None, element_id=None, reading_id=None, day=None):
         self.points = self.store.load_points()
         self.elements = self.store.load_elements()
         self.readings = self.store.load_values()
         self.dates = self.store.load_dates()
         if reading_id in self.readings:
             day = date.fromisoformat(self.readings[reading_id].recorded_at[:10])
-            self.date_id = next(key for key, value in self.dates.items() if value == day)
+        if day is not None:
+            self.date_id = next((key for key, value in self.dates.items() if value == day), None)
         self.date_list.replace({key: (day.isoformat(),) for key, day in self.dates.items()}, self.date_id)
         self.date_id = self.date_list.selected_id()
         self.active_date = self.dates.get(self.date_id)
         self.date_list.update_actions(True)
+        self.show_points(point_id, element_id, include_selected=True)
+
+    def show_points(self, point_id, element_id, *, include_selected=False):
+        self.date_point_ids = self.store.point_ids_for_date(self.date_id)
         rows = {key: (point.name, f"{point.latitude:.6f}, {point.longitude:.6f}" if point.located else "Not set")
-                for key, point in self.points.items()}
+                for key, point in self.points.items() if key in self.date_point_ids}
         self.point_list.replace(rows, point_id)
         self.point_id = self.point_list.selected_id()
-        self.point_list.update_actions(True)
-        self.show_elements(element_id, include_selected=True)
+        self.point_list.update_actions(self.active_date is not None)
+        self.show_elements(element_id, include_selected=include_selected)
 
     def show_elements(self, element_id=None, *, include_selected=False):
         day = self.active_date.isoformat() if self.active_date is not None else None
@@ -215,20 +267,16 @@ class RecordPanel:
         rows = {}
         if current is not None:
             key, reading = current
-            rows[key] = (reading.recorded_at, reading.value)
+            rows[key] = (reading.recorded_at[:10], reading.value)
         self.value_list.replace(rows)
         self.value_selected()
         self.on_selection()
-
-    def visible_elements(self):
-        return {self.elements[int(row)].name.casefold(): self.elements[int(row)].name
-                for row in self.element_list.tree.get_children()}
 
     def set_date(self, day):
         self.date_id = next(key for key, value in self.dates.items() if value == day)
         self.date_list.select(self.date_id)
         self.active_date = day
-        self.show_elements(self.element_id, include_selected=True)
+        self.show_points(self.point_id, self.element_id)
 
     def date_selected(self, event=None):
         selected = self.date_list.selected_id()
@@ -236,7 +284,7 @@ class RecordPanel:
             self.date_id = selected
             self.active_date = self.dates.get(selected)
             self.status.set("")
-            self.show_elements(self.element_id)
+            self.show_points(self.point_id, self.element_id)
 
     def point_selected(self, event=None):
         selected = self.point_list.selected_id()
@@ -246,7 +294,7 @@ class RecordPanel:
                                if element.point_id == selected and previous is not None
                                and element.name.casefold() == previous.name.casefold()), None)
             self.point_id = selected
-            self.point_list.update_actions(True)
+            self.point_list.update_actions(self.active_date is not None)
             self.status.set("")
             self.show_elements(element_id)
 
@@ -307,14 +355,14 @@ class RecordPanel:
                                 self.store.delete_date, self.date_id, self.point_id)
 
     def import_completed(self, result):
-        self.reload(result.first_point)
+        self.reload(result.first_point, day=date.fromisoformat(result.first_day) if result.first_day else None)
         if result.values or result.new_points or result.located_points:
             self.on_change()
         self.status.set(f"Imported {result.values} values · {result.new_points} new Points"
                         + (f" · {result.located_points} Points placed" if result.located_points else "")
                         + (f" · {result.duplicates} duplicates skipped" if result.duplicates else ""))
 
-    def open_editor(self, title, fields, apply, pick_map=False):
+    def open_editor(self, title, fields, apply, pick_map=False, *, notify_change=True):
         if self.editor is not None:
             self.editor.lift()
             return
@@ -351,7 +399,8 @@ class RecordPanel:
                 return
             close()
             self.reload(point_id, element_id, reading_id)
-            self.on_change()
+            if notify_change:
+                self.on_change()
             self.status.set("Saved.")
 
         buttons = ttk.Frame(panel)
@@ -369,8 +418,9 @@ class RecordPanel:
 
     def edit_point(self, edit=True):
         identifier = self.point_list.selected_id() if edit else None
-        if edit and identifier is None:
+        if self.active_date is None or (edit and identifier is None):
             return
+        day = self.active_date.isoformat()
         point = self.points.get(identifier)
         element_id = self.element_id if identifier == self.point_id else None
         reading_id = self.value_list.selected_id() if element_id is not None else None
@@ -381,7 +431,7 @@ class RecordPanel:
 
         def save(name, coordinates):
             record = Point.from_form(name, coordinates)
-            return self.store.save_point(record, identifier), element_id, reading_id
+            return self.store.save_point(record, identifier, day=day), element_id, reading_id
 
         self.open_editor("Edit Point" if edit else "Add Point", fields, save, pick_map=True)
 
@@ -408,16 +458,11 @@ class RecordPanel:
         identifier = int(rows[0]) if rows else None
         reading = self.readings.get(identifier)
         day = self.active_date.isoformat()
-        time = reading.recorded_at[11:] if reading else ""
-
-        def save(value, time):
-            time = time.strip()
-            timestamp = f"{day} {time}" if time else day
-            record = Reading.from_form(element_id, timestamp, value)
+        def save(value):
+            record = Reading.from_form(element_id, day, value)
             return point_id, element_id, self.store.save_value(record, identifier)
 
-        self.open_editor(f"Edit Value · {day}",
-                         (("Value", reading.value if reading else ""), ("Time (optional, HH:MM)", time)), save)
+        self.open_editor(f"Edit Value - {day}", (("Value", reading.value if reading else ""),), save)
 
     def delete_point(self):
         if self.point_id is not None:

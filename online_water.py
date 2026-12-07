@@ -10,7 +10,9 @@ from terrain import shape_bounds
 
 
 TILEJSON = "https://tiles.openfreemap.org/planet/latest"
-WATER_LAYERS = {"water", "water_name", "waterway"}
+MAP_LAYERS = {"water", "water_name", "waterway", "building", "transportation"}
+MAIN_ROADS = {"motorway", "trunk", "primary", "secondary", "tertiary"}
+LOCAL_ROADS = {"minor", "service", "track", "path", "raceway"}
 
 
 def read_varint(data, offset):
@@ -74,14 +76,14 @@ def paths(data, project):
     return result
 
 
-def decode_water(data, zoom, tile_x, tile_y):
+def decode_map_tile(data, zoom, tile_x, tile_y):
     tile_count = 2 ** zoom
     for number, raw_layer in fields(data):
         if number != 3:
             continue
         layer = list(fields(raw_layer))
         name = next(value.decode("utf-8") for field, value in layer if field == 1)
-        if name not in WATER_LAYERS:
+        if name not in MAP_LAYERS:
             continue
         extent = next((value for field, value in layer if field == 5), 4096)
         keys = [value.decode("utf-8") for field, value in layer if field == 3]
@@ -99,18 +101,23 @@ def decode_water(data, zoom, tile_x, tile_y):
             feature = dict(fields(feature))
             tags = iter(unpack_integers(feature.get(2, b"")))
             attributes = {keys[key]: values[value] for key, value in zip(tags, tags)}
-            if attributes.get("class") == "ocean" or 4 not in feature:
+            feature_class = attributes.get("class")
+            if feature_class == "ocean" or 4 not in feature:
+                continue
+            if name == "transportation" and (feature.get(3) != 2 or
+                                               feature_class not in MAIN_ROADS | LOCAL_ROADS):
                 continue
             label = attributes.get("name:mn") or attributes.get("name") or attributes.get("name:en")
             geometry = paths(feature[4], project)
             if not geometry:
                 continue
-            if name == "water" and feature.get(3) == 3:
+            if name in {"water", "building"} and feature.get(3) == 3:
                 bounds = shape_bounds([point for path in geometry for point in path])
-                yield "lake", label, geometry, bounds
-            elif name == "waterway" and feature.get(3) == 2:
+                yield "lake" if name == "water" else "building", label, geometry, bounds
+            elif name in {"waterway", "transportation"} and feature.get(3) == 2:
+                kind = "river" if name == "waterway" else "main road" if feature_class in MAIN_ROADS else "local road"
                 for line in geometry:
-                    yield "river", label, [line], shape_bounds(line)
+                    yield kind, label, [line], shape_bounds(line)
             elif name == "water_name" and label:
                 for path in geometry:
                     x, y = path[len(path) // 2]
@@ -141,7 +148,7 @@ def tile_request(viewport):
 
 
 def download(url, limit):
-    request = Request(url, headers={"User-Agent": "ElementMap/1.0 (waterways overlay)"})
+    request = Request(url, headers={"User-Agent": "ElementMap/1.0 (map detail)"})
     with urlopen(request, timeout=5) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
@@ -165,10 +172,10 @@ def load_tile(zoom, x, y):
         data = decoder.decompress(data, 10_000_001)
         if len(data) > 10_000_000 or not decoder.eof:
             raise ValueError("Incomplete or oversized vector tile.")
-    return tuple(decode_water(data, zoom, x, y))
+    return tuple(decode_map_tile(data, zoom, x, y))
 
 
-def load_water(zoom, left, top, right, bottom):
+def load_map_tiles(zoom, left, top, right, bottom):
     tile_url()
     coordinates = [(x, y) for y in range(top, bottom + 1) for x in range(left, right + 1)]
     with ThreadPoolExecutor(max_workers=4) as workers:

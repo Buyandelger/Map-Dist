@@ -6,21 +6,21 @@ Run this desktop app with Python 3.10 or newer and Tkinter. The standard Windows
 py app.py
 ```
 
-## Manage Points, Elements, and values
+## Manage projects, dates, Points, Elements, and values
 
-1. Under **Points**, click **Add** and enter a name and coordinates as `latitude, longitude`. You can click the map to fill in the coordinates. Select a Point from the list or click its map marker.
-2. Under **Elements**, click **Add** to name an Element at the selected Point. Select an Element to see its recorded values.
-3. Select a date and an Element, then click **Edit** under **Values** to set or update its text or numeric value. You can include a time in `HH:MM` format. If multiple readings exist for that date, the panel shows the most recently added one.
+1. Under **Project**, click **New** and enter a name and description. Use the project dropdown to switch between datasets.
+2. Select or add a date. Under **Points**, click **Add** and enter a name and coordinates as `latitude, longitude`. You can click the map to fill in the coordinates. The Points list shows the sites associated with the selected date.
+3. Under **Elements**, click **Add** to name an Element at the selected Point. Then use **Edit** under **Values** to enter a reading for the selected date. If multiple readings exist for that date, the panel shows the most recently added one.
 
 You can also double-click a row to edit it. Editing a Point lets you change its name and coordinates. Editing an Element lets you change its name. Deleting a Point also deletes its Elements and values. Deleting an Element also deletes its values. Deletions require confirmation.
 
 ## Import a spreadsheet
 
-Select **Import spreadsheet** and open a CSV or Excel `.xlsx` file. CSV works with the standard Python installation. To enable native Excel import, run `py -m pip install openpyxl` in the Python environment you use to launch the app. The importer reads the first worksheet and uses stored results for formula cells.
+Select a project, click **Import spreadsheet**, and open a CSV or Excel `.xlsx` file. CSV works with the standard Python installation. To enable native Excel import, run `py -m pip install openpyxl` in the Python environment you use to launch the app. The importer reads the first worksheet and uses stored results for formula cells.
 
-Use a header row with a **Name** column and one column per Element, such as **As**, **Cr**, or **Igeo As**. The **ID** column is ignored. Optional metadata columns include **Latitude** and **Longitude** or **Coordinates**, and **Date and time** or separate **Date** and **Time** columns. Use ISO dates and times. Date-only cells use midnight. Blank measurement cells and fully blank rows are skipped.
+Use a header row with **Name**, **Latitude**, **Longitude**, **Date**, and one column per Element, such as **As** or **Cr**. You can use a combined **Coordinates** column for latitude and longitude. Both coordinates are required on every row with readings. Use `YYYY-MM-DD` in the **Date** column, or enter a shared date in the preview for rows without one. Blank measurement cells and fully blank rows are skipped.
 
-Review Point assignments in the preview. A uniquely matching Point name is suggested, and you can link any sample to a different Point. If the file has no coordinates, you can still import the sample and place the Point later using **Edit**. Points need coordinates to appear on the map or contribute to IDW. If a row has no timestamp, enter the shared collection date and time in the preview. Import skips readings with the same Point, Element, timestamp, and value.
+Review the Point assignments in the preview. The app suggests an existing Point when the name and coordinates match. Each imported Point is linked to the dates on which it was sampled. Import skips readings with the same Point, Element, date, and value.
 
 ## Navigate the map
 
@@ -34,15 +34,13 @@ Scroll up over the map to zoom in toward the cursor, and scroll down to zoom out
 
 ## Calculate averages across all dates
 
-Open **Averages** below the map and click **Calculate average**. The table shows Points as rows and uses the visible **Elements** list for its columns. Each numeric reading for those Elements counts once across all dates, including multiple readings on the same date.
-
-Choose an Element from the **Averages** dropdown and click **Draw IDW** to map its averages across all Points with coordinates. The dropdown can also redisplay overlays already drawn in the current session. Hover over a map marker to see its average for the mapped Element. IDW requires at least two distinct locations.
+Open **Averages** and click **Calculate** to fill the table and generate IDW overlays for the project's Elements across all dates. Choose an Element from the dropdown to display its overlay. Hover over a map marker to see that Point's average. IDW requires at least two distinct locations.
 
 ## Calculate soil indices
 
-Select a date, open one of the four soil-index tabs, and click **Calculate** to fill the table. Each tab uses the latest numeric reading for each Element at each Point on the selected date. Choose an Element and click **Draw IDW** to generate its overlay. Dropdown changes only display an overlay already drawn for that Element. **Clear** removes that tab's results and overlays.
+Select a date, open one of the four soil-index tabs, and click **Calculate** to fill the table and generate its IDW overlays. Each tab uses the latest numeric reading for each Element at each Point on the selected date. The dropdown displays an existing overlay. **Clear** removes the tab's results and overlays.
 
-The columns come from the visible **Elements** list for the selected Point and date. **Reference values…** shows those Elements and fills in workbook defaults where available. Enter references for additional Elements to calculate their results. Edits apply for the current session.
+The columns come from the project's Elements. **Reference values…** fills in workbook defaults where available. Enter references for additional Elements to calculate their results. Edits apply for the current session.
 
 - **Бохирдлын зэрэг** uses `1 + concentration / MNS limit` for each Element.
 - **Гео-хуримтлалын индекс** uses the workbook's `log₂(concentration / 1.5 × background)` formula.
@@ -50,15 +48,15 @@ The columns come from the visible **Elements** list for the selected Point and d
 - **Экологийн эрсдэл** multiplies each Element's concentration by its toxic factor.
 
 Blank cells indicate missing reference values or insufficient readings.
-The workbook has no CF-specific MNS limit or geo-accumulation background. To map the saved CF readings directly, choose **CF** in **Map controls** or **Averages**, then click **Draw IDW**.
+The workbook has no CF-specific MNS limit or geo-accumulation background. To map saved CF readings directly, generate overlays in **Map controls** or **Averages**, then choose **CF**.
 
 ## Calculate a distribution
 
-1. Save the same numeric Element at two or more distinct Point locations. Use consistent units, such as °C for every Temperature entry.
-2. Select a Point and an Element from the lists. Its IDW overlay updates automatically; selecting As shows As, and selecting Cr replaces it with Cr. **Calculate** recomputes the current selection.
-3. Read the predicted values using the color range in the legend. Select **Clear distribution** to remove the overlay.
+1. In **Map controls**, click **Draw IDW** to generate overlays for every date and Element with numeric readings at two or more distinct locations.
+2. Choose a date and an Element to view a generated overlay. **Play dates** cycles through available overlays for the selected Element using a common color scale. **Clear IDW** hides the displayed overlay.
+3. Switch tabs to view that tab's selected overlay, when available. Overlay selection preserves the current map view.
 
-The calculation takes the latest numeric reading for that Element at each Point, matches names without regard to case, and averages readings at identical coordinates. It uses the nearest 12 distinct locations to the selected Point, including the selected location, with IDW power 2. Distances use a local approximation centered at the selected Point, so choose measurements in the same study area. The overlay is generated when the selection changes, without moving your map view. Changing Points preserves the selected Element name when available. If a distribution cannot be calculated, the legend explains why and the previous overlay is removed.
+The calculation takes the latest numeric reading for the Element at each Point on the selected date, matches Element names without regard to case, and averages readings at identical coordinates. It uses IDW power 2 and a local distance approximation, so use Points in the same study area.
 
 For Esri's [ArcGIS Spatial Analyst IDW tool](https://pro.arcgis.com/en/pro-app/latest/tool-reference/spatial-analyst/idw.htm), run the app from the project folder with ArcGIS Pro and an available Spatial Analyst license. The ArcGIS Python environment needs Tkinter.
 
@@ -68,9 +66,13 @@ For Esri's [ArcGIS Spatial Analyst IDW tool](https://pro.arcgis.com/en/pro-app/l
 
 If ArcPy or the Spatial Analyst license is unavailable, the app uses its local Python IDW engine. The map legend identifies which engine generated the result.
 
+## Compare element distributions
+
+Open **Duplication**, choose a project, and select one or more dates. Click **Calculate** to see one combined IDW image. Each element and date with numeric readings at two or more distinct coordinates contributes an equally weighted layer. Values are normalized within each layer. The combined score is higher where high values from multiple layers overlap, and areas outside all layer extents stay transparent. Use **Clear** to remove the image.
+
 ## Storage and map data
 
-The app creates `elements.sqlite3` in the project folder and reloads saved Points, Elements, and values on launch. Existing readings with the same Element name at a Point are grouped under one Element, ignoring differences in capitalization. When opening a database from the first version, the app also groups readings with identical coordinates under an automatically named Point.
+The app stores Projects, Dates, Points, Elements, and values in `elements.sqlite3`. The Windows installer version uses the local Element Map data folder. Existing records migrate to **Default project**, and the app uses existing readings to infer their Point-to-date assignments. Generated overlays stay available during the session until the project changes or its data is edited.
 
 The offline basemap uses public-domain Natural Earth country boundaries, populated places, rivers, and lakes. [Natural Earth cultural data](https://www.naturalearthdata.com/downloads/50m-cultural-vectors/) · [Natural Earth physical data](https://www.naturalearthdata.com/downloads/50m-physical-vectors/)
 

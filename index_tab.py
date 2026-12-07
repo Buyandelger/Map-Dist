@@ -14,12 +14,13 @@ class IndexTab:
         self.references = defaults.copy()
         self.fixed = fixed.copy()
         self.sample_fe = {}
+        self.project_references = {}
         self.elements = {}
         self.columns = {}
         self.results = {}
         self.day = None
         self.dialog = None
-        frame = ttk.Frame(notebook, padding=5)
+        self.frame = frame = ttk.Frame(notebook, padding=5)
         notebook.add(frame, text=self.title)
         actions = ttk.Frame(frame)
         actions.pack(fill="x")
@@ -29,9 +30,7 @@ class IndexTab:
         self.metric = tk.StringVar(master=frame)
         self.metric_picker = ttk.Combobox(actions, textvariable=self.metric, state="readonly", width=18)
         self.metric_picker.pack(side="left", padx=(5, 4))
-        self.metric_picker.bind("<<ComboboxSelected>>", self.show_selected)
-        self.draw_button = ttk.Button(actions, text="Draw IDW", command=self.draw_selected, state="disabled")
-        self.draw_button.pack(side="left")
+        self.metric_picker.bind("<<ComboboxSelected>>", self.app.overlay_selection_changed)
         self.status = tk.StringVar(master=frame, value="Select a date, then click Calculate.")
         ttk.Label(frame, textvariable=self.status).pack(anchor="w")
         table = ttk.Frame(frame)
@@ -48,6 +47,13 @@ class IndexTab:
         vertical.grid(row=0, column=1, sticky="ns")
         self.tree.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
 
+    def switch_project(self, previous, current):
+        self.project_references[previous] = self.references, self.fixed, self.sample_fe
+        _, _, defaults, fixed = INDEX_SETTINGS[self.kind]
+        self.references, self.fixed, self.sample_fe = self.project_references.get(
+            current, (defaults.copy(), fixed.copy(), {}),
+        )
+
     def sync_elements(self, elements):
         if self.elements == elements:
             return
@@ -61,29 +67,11 @@ class IndexTab:
         self.tree.set_sort_columns({"point": ("Point", str.casefold),
                                     **{key: (name, numeric_value) for key, name in self.columns.items()}})
         self.metric_picker.configure(values=tuple(self.columns.values()))
-        self.metric.set(self.columns.get(previous_metric, ""))
+        self.metric.set(self.columns.get(previous_metric, next(iter(self.columns.values()), "")))
 
     def metric_key(self):
         label = self.metric.get()
         return next((key for key, name in self.columns.items() if name == label), None)
-
-    def show_selected(self, event=None):
-        metric = self.metric_key()
-        if metric is not None and not self.app.show_cached_distribution((self, metric)):
-            self.status.set(f"No saved IDW for {self.columns[metric]}. Click Draw IDW.")
-
-    def draw_selected(self):
-        if self.metric_key() is None:
-            self.status.set("Choose an Element to draw its IDW.")
-            return
-        date = self.app.records.active_date
-        if date is None:
-            self.status.set("Select a date to draw IDW.")
-            return
-        if self.day != date.isoformat():
-            self.status.set("Click Calculate for the selected date before drawing IDW.")
-            return
-        self.app.draw_index(self)
 
     def clear(self):
         self.app.invalidate_distributions(self)
@@ -93,7 +81,6 @@ class IndexTab:
         self.results.clear()
         if rows := self.tree.get_children():
             self.tree.delete(*rows)
-        self.draw_button.state(["disabled"])
         self.status.set("Select a date, then click Calculate.")
 
     def calculate(self):
@@ -118,10 +105,10 @@ class IndexTab:
             self.tree.insert("", "end", iid=str(point_id), values=(point.name, *values))
         self.tree.apply_sort()
         if self.results:
-            self.draw_button.state(["!disabled"])
             self.status.set(f"{self.day} · {len(self.results)} Points{reference_hint}")
         else:
             self.status.set(f"{self.day} · No calculable results{reference_hint}.")
+        self.app.calculate_index_overlays(self)
 
     def edit_reference(self):
         if self.dialog is not None:

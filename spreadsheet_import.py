@@ -1,9 +1,10 @@
 import csv
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
-from records import ImportPoint, Point, parse_timestamp
+from records import ImportPoint, Point, parse_day
 
 
 HEADERS = {
@@ -113,18 +114,15 @@ def parse_samples(rows):
             lat, lon = get("latitude"), get("longitude")
             coordinates = get("coordinates") or (f"{lat}, {lon}" if lat or lon else "")
             point = Point.from_form(get("name"), coordinates)
-            date, time = get("date"), get("time")
-            timestamp = get("timestamp") or (f"{date[:10]} {time}" if date and time else date or time)
-            if timestamp:
-                if len(timestamp) == 10:
-                    timestamp += " 00:00"
-                timestamp = parse_timestamp(timestamp)
-            sample = samples.setdefault(point.name.casefold(), Sample(point))
-            if point.located:
-                if sample.point.located and (point.latitude, point.longitude) != (sample.point.latitude, sample.point.longitude):
-                    raise ValueError("The same sample name has different coordinates.")
-                if not sample.point.located:
-                    sample.point = Point(sample.point.name, point.latitude, point.longitude)
+            if not point.located:
+                raise ValueError("Latitude and longitude are required.")
+            date_key = "date" if "date" in metadata else "timestamp"
+            index = metadata.get(date_key, len(raw))
+            raw_day = raw[index] if index < len(raw) else None
+            day = raw_day.date().isoformat() if isinstance(raw_day, datetime) else cell_text(raw_day)
+            timestamp = parse_day(day) if day else ""
+            key = point.name.casefold(), point.latitude, point.longitude
+            sample = samples.setdefault(key, Sample(point))
             sample.readings.extend((name, timestamp, value) for name, value in readings)
         except ValueError as error:
             raise ValueError(f"Row {row_number}. {error}") from error
@@ -145,7 +143,7 @@ def recommend_point(sample, existing):
 def prepare_import(samples, assignments, fallback_timestamp):
     needs_timestamp = any(not timestamp for sample in samples for _, timestamp, _ in sample.readings)
     if needs_timestamp:
-        fallback_timestamp = parse_timestamp(fallback_timestamp)
+        fallback_timestamp = parse_day(fallback_timestamp)
     return tuple(ImportPoint(sample.point, existing_id,
                              tuple((name, timestamp or fallback_timestamp, value)
                                    for name, timestamp, value in sample.readings))

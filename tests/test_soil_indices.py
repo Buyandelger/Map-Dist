@@ -5,32 +5,35 @@ from datetime import date
 from app import ElementMap
 from index_tab import IndexTab
 from record_panel import RecordPanel
-from records import Element, Measurement
+from records import Element, Measurement, Point
 from soil_indices import INDEX_SETTINGS, calculate_indices
 
 
 class SoilIndexTests(unittest.TestCase):
     day = "2026-06-30"
 
-    def test_index_dropdown_only_looks_for_a_cached_overlay(self):
-        app = ElementMap.__new__(ElementMap)
-        app.records = Mock(active_date=date.fromisoformat(self.day))
-        app.show_cached_distribution = Mock(return_value=False)
-        app.draw_index = Mock()
+    def test_index_calculate_sends_all_calculated_metrics_to_idw(self):
+        app = Mock(index_overlay=None)
+        app.records.active_date = date.fromisoformat(self.day)
+        app.records.points = {1: Point("A", 45, 99), 2: Point("B", 46, 100)}
+        app.store.load_measurements.return_value = [
+            Measurement(point, self.day, metric, "12") for point in (1, 2) for metric in ("As", "Cr")
+        ]
         tab = IndexTab.__new__(IndexTab)
         tab.app = app
-        tab.day = None
-        tab.columns = {"element:cf": "CF"}
-        tab.references = {}
-        tab.metric = Mock()
-        tab.metric.get.return_value = "CF"
+        tab.kind = "geo"
+        tab.references = {"as": 2, "cr": 4}
+        tab.fixed = INDEX_SETTINGS["geo"][3]
+        tab.sample_fe = {}
+        tab.elements = {"as": "As", "cr": "Cr"}
+        tab.columns = {"element:as": "As", "element:cr": "Cr"}
+        tab.results = {}
         tab.status = Mock()
-        tab.calculate = Mock()
-        tab.show_selected()
-        app.show_cached_distribution.assert_called_once_with((tab, "element:cf"))
-        tab.calculate.assert_not_called()
-        app.draw_index.assert_not_called()
-        self.assertIn("No saved IDW for CF", tab.status.set.call_args.args[0])
+        tab.tree = Mock()
+        tab.tree.get_children.return_value = ()
+        tab.calculate()
+        self.assertEqual(set(tab.results[1]), {"element:as", "element:cr"})
+        app.calculate_index_overlays.assert_called_once_with(tab)
 
     def test_app_element_can_be_calculated_in_every_index(self):
         readings = [Measurement(1, self.day, "Custom", "12"),
@@ -58,26 +61,22 @@ class SoilIndexTests(unittest.TestCase):
         self.assertAlmostEqual(result["element:as"], 2 * result["element:cr"])
         self.assertNotIn("element:pb", result)
 
-    def test_calculation_tabs_use_only_the_elements_in_the_visible_list(self):
+    def test_calculation_tabs_use_the_project_elements(self):
         panel = RecordPanel.__new__(RecordPanel)
         panel.elements = {1: Element(1, "As"), 2: Element(1, "EF As"), 3: Element(2, "V")}
-        panel.element_id = 1
-        panel.element_list = Mock()
-        panel.element_list.tree.get_children.return_value = ("1",)
         app = ElementMap.__new__(ElementMap)
         app.records = panel
-        app.calculation_elements = {}
         app.daily_picker = Mock()
+        app.daily_picker.get.return_value = ""
         app.average_picker = Mock()
         app.average_picker.get.return_value = ""
         app.index_tabs = [Mock() for _ in range(4)]
-        app.averages_loaded = True
-        app.calculate_averages = Mock()
+        app.refresh_calculate = Mock()
         app.sync_calculation_elements()
-        self.assertEqual(app.calculation_elements, {"as": "As"})
+        expected = {"as": "As", "ef as": "EF As", "v": "V"}
+        self.assertEqual(app.calculation_elements, expected)
         for tab in app.index_tabs:
-            tab.sync_elements.assert_called_once_with({"as": "As"})
-        app.calculate_averages.assert_called_once()
+            tab.sync_elements.assert_called_once_with(expected)
 
     def test_index_columns_follow_app_element_additions_and_removals(self):
         tab = IndexTab.__new__(IndexTab)

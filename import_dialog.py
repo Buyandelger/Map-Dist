@@ -48,7 +48,7 @@ class ImportDialog:
         self.target = ttk.Combobox(assignment, values=list(self.targets.values()), state="readonly")
         self.target.pack(side="left", fill="x", expand=True)
         self.target.bind("<<ComboboxSelected>>", self.change_assignment)
-        ttk.Label(panel, text="Points without coordinates can be placed on the map after import.").grid(
+        ttk.Label(panel, text="Each sample uses its spreadsheet coordinates and collection date.").grid(
             row=3, column=0, sticky="w", pady=(0, 6))
 
         self.timestamp = tk.StringVar(master=dialog)
@@ -56,10 +56,10 @@ class ImportDialog:
         if needs_timestamp:
             date = ttk.Frame(panel)
             date.grid(row=4, column=0, sticky="ew", pady=(0, 8))
-            ttk.Label(date, text="Date and time for undated rows").pack(side="left", padx=(0, 8))
+            ttk.Label(date, text="Date for undated rows").pack(side="left", padx=(0, 8))
             stamp_entry = ttk.Entry(date, textvariable=self.timestamp, width=20)
             stamp_entry.pack(side="left")
-            ttk.Label(date, text="YYYY-MM-DD HH:MM").pack(side="left", padx=(6, 0))
+            ttk.Label(date, text="YYYY-MM-DD").pack(side="left", padx=(6, 0))
         actions = ttk.Frame(panel)
         actions.grid(row=5, column=0, sticky="ew")
         ttk.Button(actions, text="Import", command=self.import_data).pack(side="right")
@@ -89,7 +89,18 @@ class ImportDialog:
         selection = self.table.selection()
         if selection and self.target.current() >= 0:
             index = int(selection[0])
-            self.assignments[index] = self.target_ids[self.target.current()]
+            identifier = self.target_ids[self.target.current()]
+            existing = self.points.get(identifier)
+            point = self.samples[index].point
+            if existing and existing.located and (
+                abs(existing.latitude - point.latitude) > 0.000001
+                or abs(existing.longitude - point.longitude) > 0.000001
+            ):
+                messagebox.showerror("Point coordinates differ", "Choose a Point at the spreadsheet coordinates.",
+                                     parent=self.dialog)
+                self.select_sample()
+                return
+            self.assignments[index] = identifier
             self.table.item(selection[0], values=self.row_values(index))
 
     def import_data(self):
